@@ -32,6 +32,12 @@ export interface BroadcastOptions {
   targetParticipantId?: string;
   fileId?: string;
   requireEdit?: boolean;
+  /**
+   * Applied by whichever gateway owns the target socket. This travels over the
+   * Redis bus, so a kick/deny issued on one gateway also closes a ghost socket
+   * attached to another one.
+   */
+  closeWith?: { code: number; reason: string };
 }
 
 interface BusPayload {
@@ -219,9 +225,14 @@ function deliverLocal(payload: BusPayload): void {
     : null;
 
   for (const socket of sockets.values()) {
+    const targeted =
+      options.targetParticipantId !== undefined &&
+      socket.participant?.id === options.targetParticipantId;
     // Waiting participants may receive their own admission/error responses, but
     // they must not observe live room chat, files, presence, or workspace data.
-    if (socket.participant?.state !== "ADMITTED") continue;
+    // Targeted messages (admitted, denied, kicked) are addressed to one socket
+    // and must reach it even before its cached record flips to ADMITTED.
+    if (socket.participant?.state !== "ADMITTED" && !targeted) continue;
     if (options.exceptSocketId && socket.id === options.exceptSocketId)
       continue;
     if (
@@ -241,6 +252,13 @@ function deliverLocal(payload: BusPayload): void {
       continue;
     }
     socket.sendMessage(message);
+    if (targeted && options.closeWith) {
+      const { code, reason } = options.closeWith;
+      socket.unbind();
+      // Let the close frame flush, but do not keep the process alive for it.
+      const timer = setTimeout(() => socket.close(code, reason), 120);
+      timer.unref?.();
+    }
   }
 }
 
@@ -280,59 +298,88 @@ function publish(payload: BusPayload): void {
 }
 
 let busReady = false;
+let busInitPromise: Promise<void> | null = null;
+let busListenersAttached = false;
 
 export async function initBus(): Promise<void> {
   if (busReady) return;
-  busReady = true;
-  const subscriber = getSubscriber();
-  await subscriber.psubscribe(keys.busPattern(), keys.fsBusPattern());
-  subscriber.on(
-    "pmessage",
-    (pattern: string, _channel: string, raw: string) => {
-      try {
-        if (pattern === keys.fsBusPattern()) {
-          const payload = JSON.parse(raw) as FsBusPayload;
-          handleFsBusPayload(payload);
-          return;
-        }
-        const payload = JSON.parse(raw) as BusPayload;
-        if (payload.origin === INSTANCE_ID) return;
-        if (!payload.roomId || !payload.message) return;
-        messageRoom.set(payload.message, payload.roomId);
-        const cleanup = applyRemoteRoomMessage(
-          payload.roomId,
-          payload.message,
-          roomSockets.get(payload.roomId)?.values() ?? [],
-        );
-        if (cleanup.clearFileSubscriptions && cleanup.participantIdToClear) {
-          clearParticipantFileSubscriptions(
-            payload.roomId,
-            cleanup.participantIdToClear,
-          );
-        }
-        // Keep this gateway's server-side Yjs document current when another
-        // gateway accepts an edit. The same CRDT update is also forwarded to
-        // subscribed browsers, but read-only clients may never echo it back.
-        if (
-          payload.message.type === "yjs_sync" &&
-          payload.message.data.kind === "diff"
-        ) {
-          const bytes = Buffer.from(payload.message.data.update, "base64");
-          if (bytes.length > 0) {
-            applyUpdate(
+  // Concurrent start-up callers share one attempt, and a failed subscribe must
+  // leave the bus unready so the next call retries instead of silently
+  // publishing into a channel nobody is subscribed to.
+  if (busInitPromise) return busInitPromise;
+  busInitPromise = (async () => {
+    const subscriber = getSubscriber();
+    if (!busListenersAttached) {
+      busListenersAttached = true;
+      subscriber.on(
+        "pmessage",
+        (pattern: string, _channel: string, raw: string) => {
+          try {
+            if (pattern === keys.fsBusPattern()) {
+              const payload = JSON.parse(raw) as FsBusPayload;
+              handleFsBusPayload(payload);
+              return;
+            }
+            const payload = JSON.parse(raw) as BusPayload;
+            if (payload.origin === INSTANCE_ID) return;
+            if (!payload.roomId || !payload.message) return;
+            messageRoom.set(payload.message, payload.roomId);
+            const cleanup = applyRemoteRoomMessage(
               payload.roomId,
-              payload.message.data.fileId,
-              new Uint8Array(bytes),
-              "redis-bus",
+              payload.message,
+              roomSockets.get(payload.roomId)?.values() ?? [],
             );
+            if (
+              cleanup.clearFileSubscriptions &&
+              cleanup.participantIdToClear
+            ) {
+              clearParticipantFileSubscriptions(
+                payload.roomId,
+                cleanup.participantIdToClear,
+              );
+            }
+            // Keep this gateway's server-side Yjs document current when another
+            // gateway accepts an edit. The same CRDT update is also forwarded to
+            // subscribed browsers, but read-only clients may never echo it back.
+            if (
+              payload.message.type === "yjs_sync" &&
+              payload.message.data.kind === "diff"
+            ) {
+              const bytes = Buffer.from(payload.message.data.update, "base64");
+              if (bytes.length > 0) {
+                applyUpdate(
+                  payload.roomId,
+                  payload.message.data.fileId,
+                  new Uint8Array(bytes),
+                  "redis-bus",
+                );
+              }
+            }
+            deliverLocal(payload);
+          } catch (error) {
+            log.warn("bad bus payload", { error: String(error) });
           }
-        }
-        deliverLocal(payload);
+        },
+      );
+    }
+    // A short Redis blip during boot must not leave the gateway permanently
+    // unable to publish or receive cross-gateway frames.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await subscriber.psubscribe(keys.busPattern(), keys.fsBusPattern());
+        break;
       } catch (error) {
-        log.warn("bad bus payload", { error: String(error) });
+        if (attempt >= 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
       }
-    },
-  );
+    }
+    busReady = true;
+  })();
+  try {
+    await busInitPromise;
+  } finally {
+    busInitPromise = null;
+  }
 }
 
 export async function shutdownBus(): Promise<void> {

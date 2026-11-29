@@ -59,6 +59,8 @@ export const keys = {
   fileIndex: (roomId: string) => `${room(roomId)}:fileIndex`,
   host: (roomId: string) => `${room(roomId)}:host`,
   doc: (roomId: string, fileId: string) => `${room(roomId)}:doc:${fileId}`,
+  seedLock: (roomId: string, fileId: string) =>
+    `${room(roomId)}:seed:${fileId}`,
   bus: (roomId: string) => `${room(roomId)}:bus`,
   busPattern: () => key("room:*:bus"),
   fsBus: (roomId: string) => `${room(roomId)}:fs`,
@@ -71,4 +73,5 @@ export const keys = {
   endLock: (roomId: string) => key(`lock:end:${roomId}`),
   createRate: (ipHash: string) => key(`rl:create:${ipHash}`),
   activeRooms: () => key("rooms:active"),
+  hostDetach: () => key("rooms:host-detach"),
 } as const;

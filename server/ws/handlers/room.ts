@@ -43,6 +43,7 @@ import { clearParticipant, clearRoomPresence } from "../presence-store";
 import { hasDifferentLiveSocket } from "../socket-ownership";
 import { buildRoomState, notifyWaiting } from "../state";
 import { reconnectRejection } from "../reconnect-policy";
+import { getRedis, keys } from "@/lib/redis";
 
 const log = createLogger({ scope: "room" });
 
@@ -147,10 +148,10 @@ async function joinAsExisting(
   data: ClientPayloads["join_room"],
   access: "reconnect" | "host",
 ): Promise<void> {
-  evictPreviousSocket(room.id, existing, ctx);
   // Resuming an identity must keep its current role and grants. The atomic
   // claim also rejects stale credentials, waiting participants, and reconnects
-  // into a room that was locked after the initial request check.
+  // into a room that was locked after the initial request check. Claim before
+  // evicting: if the claim fails, the previous live socket must keep working.
   const next = await claimParticipantSocket(
     room.id,
     existing.id,
@@ -168,6 +169,7 @@ async function joinAsExisting(
     }
     throw new WsError("CONFLICT", "This participant is no longer admitted");
   }
+  evictPreviousSocket(room.id, existing, ctx);
   await attach(ctx, room, next, { announce: "rejoin" });
 }
 
@@ -227,10 +229,18 @@ export async function handleJoinRoom(
     data.hostToken,
   );
   if (isHost) {
-    const host = await getParticipant(room.id, room.hostParticipantId);
-    if (host?.state === "ADMITTED") {
-      await joinAsExisting(ctx, room, host, data, "host");
-      return;
+    let host = await getParticipant(room.id, room.hostParticipantId);
+    // A host who explicitly left was stuck with a LEFT record forever: the
+    // host token only matched ADMITTED, so the next join created a new VIEWER
+    // while hostParticipantId still pointed at the abandoned record.
+    if (host && host.state !== "REMOVED" && host.state !== "DENIED") {
+      if (host.state !== "ADMITTED") {
+        host = await updateParticipant(room.id, host.id, { state: "ADMITTED" });
+      }
+      if (host) {
+        await joinAsExisting(ctx, room, host, data, "host");
+        return;
+      }
     }
   }
 
@@ -349,6 +359,93 @@ export async function handleLeaveRoom(ctx: SocketContext): Promise<void> {
   ctx.close(1000, "Left session");
 }
 
+const HOST_DETACH_GRACE_MS = 30_000;
+const HOST_DETACH_POLL_MS = 2_000;
+
+function hostDetachMember(roomId: string, hostId: string): string {
+  return JSON.stringify({ roomId, hostId });
+}
+
+async function runHostDetach(roomId: string, hostId: string): Promise<void> {
+  try {
+    const room = await getRoom(roomId);
+    if (
+      !room ||
+      room.workspaceMode !== "local-fs" ||
+      room.hostParticipantId !== hostId
+    ) {
+      return;
+    }
+    const host = await getParticipant(roomId, hostId);
+    // A live socket means the host reconnected during the grace window.
+    // The participant record's 60s presence grace is intentionally not
+    // used here: this sweeper is the shorter, workspace-specific window.
+    if (host?.state === "ADMITTED" && host.socketId) return;
+    const { detachLocalWorkspace } = await import("./fs");
+    await detachLocalWorkspace(room);
+  } catch (error) {
+    log.warn("host detach failed", { roomId, error: String(error) });
+  }
+}
+
+/**
+ * A host tab can disappear without an explicit leave. Give it a short window
+ * to reconnect before dropping the folder, so a transient network blip does
+ * not destroy the workspace. The deadline lives in Redis, so a gateway
+ * restart or a different gateway still processes it.
+ */
+async function scheduleHostDetach(
+  roomId: string,
+  hostId: string,
+): Promise<void> {
+  try {
+    await getRedis().zadd(
+      keys.hostDetach(),
+      Date.now() + HOST_DETACH_GRACE_MS,
+      hostDetachMember(roomId, hostId),
+    );
+  } catch (error) {
+    log.warn("host detach queue failed", { roomId, error: String(error) });
+  }
+}
+
+export function startHostDetachSweeper(): () => void {
+  const tick = async (): Promise<void> => {
+    try {
+      const members = await getRedis().zrangebyscore(
+        keys.hostDetach(),
+        0,
+        Date.now(),
+        "LIMIT",
+        0,
+        50,
+      );
+      for (const member of members) {
+        // Claim before running so two gateways cannot detach at the same time.
+        if ((await getRedis().zrem(keys.hostDetach(), member)) !== 1) continue;
+        let parsed: { roomId?: unknown; hostId?: unknown };
+        try {
+          parsed = JSON.parse(member) as { roomId?: unknown; hostId?: unknown };
+        } catch {
+          continue;
+        }
+        if (
+          typeof parsed.roomId === "string" &&
+          typeof parsed.hostId === "string"
+        ) {
+          await runHostDetach(parsed.roomId, parsed.hostId);
+        }
+      }
+    } catch (error) {
+      log.warn("host detach sweep failed", { error: String(error) });
+    }
+  };
+  const timer = setInterval(() => void tick(), HOST_DETACH_POLL_MS);
+  timer.unref?.();
+  void tick();
+  return () => clearInterval(timer);
+}
+
 /**
  * Cleans up a socket that is going away. Safe to call twice: if another socket
  * has already taken over the participant, the record is left untouched.
@@ -410,6 +507,21 @@ export async function detachSocket(
       { participantId: participant.id, reason },
       {},
     );
+    // Explicit leave is terminal, but a dropped host may reconnect. Detach
+    // immediately on leave, otherwise after a grace period during which a
+    // reconnecting host keeps the folder.
+    const room = await getRoom(roomId);
+    if (
+      room?.workspaceMode === "local-fs" &&
+      room.hostParticipantId === participant.id
+    ) {
+      if (reason === "left") {
+        const { detachLocalWorkspace } = await import("./fs");
+        await detachLocalWorkspace(room);
+      } else {
+        await scheduleHostDetach(roomId, participant.id);
+      }
+    }
   }
 
   ctx.unbind();

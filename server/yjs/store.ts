@@ -35,23 +35,30 @@ async function loadSnapshot(
   return raw ? new Uint8Array(raw) : null;
 }
 
-function evictIfNeeded(): void {
+function evictIfNeeded(protectKey?: string): void {
   if (docs.size <= MAX_LIVE_DOCS) return;
   const candidates = [...docs.entries()]
-    .filter(([, entry]) => entry.refs.size === 0)
+    // Never evict the entry currently being acquired, and never drop a dirty
+    // document before its persist succeeds: a fire-and-forget write could be
+    // lost if the process exits between eviction and completion. Dirty
+    // documents keep their retry timer and become evictable once persisted.
+    .filter(
+      ([key, entry]) =>
+        key !== protectKey && entry.refs.size === 0 && !entry.dirty,
+    )
     .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
   while (docs.size > MAX_LIVE_DOCS && candidates.length > 0) {
     const next = candidates.shift();
     if (!next) break;
     const [key, entry] = next;
-    if (docs.get(key) !== entry || entry.refs.size > 0) continue;
-    docs.delete(key);
+    if (docs.get(key) !== entry || entry.refs.size > 0 || entry.dirty) {
+      continue;
+    }
     if (entry.timer) {
       clearTimeout(entry.timer);
       entry.timer = null;
     }
-    const separator = key.indexOf(":");
-    void persist(key.slice(0, separator), key.slice(separator + 1), entry);
+    docs.delete(key);
   }
 }
 
@@ -89,7 +96,7 @@ export async function acquireDoc(
         persistAttempts: 0,
       };
       docs.set(key, entry);
-      evictIfNeeded();
+      evictIfNeeded(key);
       return entry;
     })();
     acquiring.set(key, pending);
@@ -129,6 +136,39 @@ export function getDoc(roomId: string, fileId: string): Y.Doc | null {
   return docs.get(docKey(roomId, fileId))?.doc ?? null;
 }
 
+export async function loadDocSnapshot(
+  roomId: string,
+  fileId: string,
+): Promise<Uint8Array | null> {
+  return loadSnapshot(roomId, fileId);
+}
+
+/** Applies a snapshot produced by another gateway without marking it dirty. */
+export function applyDocSnapshot(
+  roomId: string,
+  fileId: string,
+  snapshot: Uint8Array,
+): boolean {
+  const entry = docs.get(docKey(roomId, fileId));
+  if (!entry) return false;
+  try {
+    Y.applyUpdate(entry.doc, snapshot, "redis");
+    entry.lastUsed = Date.now();
+    return true;
+  } catch (error) {
+    log.warn("rejected snapshot", { roomId, fileId, error: String(error) });
+    return false;
+  }
+}
+
+/** Drops a local entry without touching the Redis snapshot owned by others. */
+export function discardDoc(roomId: string, fileId: string): void {
+  const key = docKey(roomId, fileId);
+  const entry = docs.get(key);
+  if (entry?.timer) clearTimeout(entry.timer);
+  docs.delete(key);
+}
+
 export function applyUpdate(
   roomId: string,
   fileId: string,
@@ -154,6 +194,15 @@ export function encodeSnapshot(
 ): Uint8Array | null {
   const entry = docs.get(docKey(roomId, fileId));
   return entry ? Y.encodeStateAsUpdate(entry.doc) : null;
+}
+
+export function encodeVector(
+  roomId: string,
+  fileId: string,
+): Uint8Array | null {
+  const entry = docs.get(docKey(roomId, fileId));
+  if (!entry) return null;
+  return Y.encodeStateVector(entry.doc);
 }
 
 export function encodeDiff(
@@ -208,6 +257,9 @@ export function readPlainText(roomId: string, fileId: string): string | null {
 
 function markDirty(roomId: string, fileId: string, entry: DocEntry): void {
   entry.dirty = true;
+  // A document that exhausted its retry budget gets a fresh chance when new
+  // edits arrive; otherwise it would stay dirty in memory forever.
+  if (entry.persistAttempts >= MAX_PERSIST_ATTEMPTS) entry.persistAttempts = 0;
   if (entry.timer) return;
   entry.timer = setTimeout(() => {
     entry.timer = null;
@@ -281,10 +333,7 @@ async function persist(
     // A failed persist must not strand a dirty document. Re-arm a retry while
     // attempts remain, otherwise a doc with no refs and no timer would keep
     // its edits only in memory until the gateway restarts.
-    if (
-      entry.persistAttempts < MAX_PERSIST_ATTEMPTS &&
-      !entry.timer
-    ) {
+    if (entry.persistAttempts < MAX_PERSIST_ATTEMPTS && !entry.timer) {
       entry.timer = setTimeout(() => {
         entry.timer = null;
         void persist(roomId, fileId, entry);

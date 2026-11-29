@@ -1,4 +1,8 @@
-import type { ClientPayloads } from "@/lib/ws-protocol";
+import {
+  MAX_YJS_PAYLOAD_CHARS,
+  MAX_YJS_UPDATE_BYTES,
+  type ClientPayloads,
+} from "@/lib/ws-protocol";
 import { hasCapability } from "@/lib/acl";
 import {
   getFileById,
@@ -21,12 +25,18 @@ import {
 import type { SocketContext } from "../connection";
 import {
   acquireDoc,
+  applyDocSnapshot,
   applyUpdate,
   deleteDoc,
+  discardDoc,
   encodeDiff,
   encodeSnapshot,
+  encodeVector,
+  flushDoc,
+  loadDocSnapshot,
   seedDoc,
 } from "../../yjs/store";
+import { getRedis, keys } from "@/lib/redis";
 import { createFsRequest, nextRequestId } from "../../fs/pending";
 import { scheduleWriteback } from "../../fs/writeback";
 import { createLogger } from "../../logger";
@@ -136,10 +146,18 @@ async function deliverSnapshot(
 ): Promise<void> {
   const snapshot = encodeSnapshot(room.id, file.fileId);
   if (!snapshot) throw new WsError("INTERNAL", "Document unavailable");
+  const update = Buffer.from(snapshot).toString("base64");
+  if (update.length > MAX_YJS_PAYLOAD_CHARS) {
+    throw new WsError(
+      "PAYLOAD_TOO_LARGE",
+      "This file is too large to sync; reduce its size before opening it",
+    );
+  }
   ctx.send("yjs_sync", {
     fileId: file.fileId,
-    update: Buffer.from(snapshot).toString("base64"),
+    update,
     kind: "snapshot",
+    stateVector: encodeStateVectorBase64(room.id, file.fileId),
   });
 }
 
@@ -189,6 +207,26 @@ function replayFilePresence(
  * disk. A failed read must not leave an empty document behind: otherwise the
  * next open sees `created === false` and serves empty content forever.
  */
+const SEED_LOCK_TTL_MS = 15_000;
+const SEED_WAIT_MS = 12_000;
+
+async function releaseSeedLock(
+  redis: ReturnType<typeof getRedis>,
+  lockKey: string,
+  token: string,
+): Promise<void> {
+  try {
+    await redis.eval(
+      `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end`,
+      1,
+      lockKey,
+      token,
+    );
+  } catch {
+    // The lock has a TTL; a failed release only delays the next attempt.
+  }
+}
+
 async function acquireSeededDoc(
   room: RoomRecord,
   file: FileMeta,
@@ -196,10 +234,62 @@ async function acquireSeededDoc(
 ): Promise<void> {
   const { created } = await acquireDoc(room.id, file.fileId, ctx.id);
   if (!created || room.workspaceMode !== "local-fs") return;
+
+  // The in-process lock only serializes sockets on this gateway. Two gateways
+  // can both see a cold document, read the same disk file, and seed two Yjs
+  // histories with different client ids, which duplicates the text when the
+  // snapshots merge. A short Redis lock elects one seeder; the others wait for
+  // its published snapshot.
+  const redis = getRedis();
+  const lockKey = keys.seedLock(room.id, file.fileId);
+  const token = crypto.randomUUID();
+  const deadline = Date.now() + SEED_WAIT_MS;
+  let seeded = false;
   try {
-    await seedFromDisk(room, file, ctx);
+    for (;;) {
+      const existing = await loadDocSnapshot(room.id, file.fileId);
+      if (existing) {
+        applyDocSnapshot(room.id, file.fileId, existing);
+        return;
+      }
+      const acquired = await redis.set(
+        lockKey,
+        token,
+        "PX",
+        SEED_LOCK_TTL_MS,
+        "NX",
+      );
+      if (acquired) {
+        try {
+          // The previous holder may have published between the check and SET.
+          const raced = await loadDocSnapshot(room.id, file.fileId);
+          if (raced) {
+            applyDocSnapshot(room.id, file.fileId, raced);
+            return;
+          }
+          await seedFromDisk(room, file, ctx);
+          await flushDoc(room.id, file.fileId);
+          seeded = true;
+          return;
+        } catch (error) {
+          await deleteDoc(room.id, file.fileId);
+          throw error;
+        } finally {
+          await releaseSeedLock(redis, lockKey, token);
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new WsError(
+          "FS_NOT_CONNECTED",
+          "Timed out waiting for the host to load this document",
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   } catch (error) {
-    await deleteDoc(room.id, file.fileId);
+    // Never leave an empty in-memory document behind as if it were seeded; a
+    // later open would otherwise see created === false and serve empty text.
+    if (!seeded) discardDoc(room.id, file.fileId);
     throw error;
   }
 }
@@ -226,6 +316,14 @@ export async function openFile(
   replayFilePresence(ctx, room, file.fileId);
 }
 
+function encodeStateVectorBase64(
+  roomId: string,
+  fileId: string,
+): string | undefined {
+  const vector = encodeVector(roomId, fileId);
+  return vector ? Buffer.from(vector).toString("base64") : undefined;
+}
+
 export async function handleFileSyncRequest(
   ctx: SocketContext,
   data: ClientPayloads["yjs_sync_request"],
@@ -246,10 +344,18 @@ export async function handleFileSyncRequest(
         : undefined;
       const update = encodeDiff(room.id, file.fileId, stateVector);
       if (!update) throw new WsError("INTERNAL", "Document unavailable");
+      const encoded = Buffer.from(update).toString("base64");
+      if (encoded.length > MAX_YJS_PAYLOAD_CHARS) {
+        throw new WsError(
+          "PAYLOAD_TOO_LARGE",
+          "This file is too large to sync; reduce its size before opening it",
+        );
+      }
       ctx.send("yjs_sync", {
         fileId: file.fileId,
-        update: Buffer.from(update).toString("base64"),
+        update: encoded,
         kind: stateVector ? "diff" : "snapshot",
+        stateVector: encodeStateVectorBase64(room.id, file.fileId),
       });
     });
   } catch (error) {
@@ -281,7 +387,7 @@ export async function handleYjsUpdate(
       const bytes = Buffer.from(data.update, "base64");
       if (bytes.length === 0)
         throw new WsError("INVALID_MESSAGE", "Empty update");
-      if (bytes.length > 300_000)
+      if (bytes.length > MAX_YJS_UPDATE_BYTES)
         throw new WsError("PAYLOAD_TOO_LARGE", "Update too large");
 
       const applied = applyUpdate(

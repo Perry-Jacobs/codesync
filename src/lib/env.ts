@@ -27,6 +27,8 @@ const envSchema = z.object({
     .max(86_400)
     .default(600),
   TRUST_PROXY_HEADERS: z.enum(["true", "false"]).default("false"),
+  /** Number of trusted proxies whose X-Forwarded-For entries may be stripped. */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
   JWT_SECRET: z
     .string()
     .min(16)

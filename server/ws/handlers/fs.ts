@@ -242,6 +242,31 @@ export async function handleFileOp(
   throw new WsError("INVALID_MESSAGE", "Unsupported file operation");
 }
 
+/**
+ * Drops a local-fs workspace when its host is gone and returns the room to a
+ * virtual workspace. Host-backed content cannot be served by anyone else, so
+ * leaving guests pointed at it only produces permanent FS timeouts.
+ */
+export async function detachLocalWorkspace(room: RoomRecord): Promise<void> {
+  clearRoomFileSubscriptions(room.id);
+  const previous = await listFiles(room.id);
+  cancelWritebacks(room.id);
+  await clearRoomDocs(room.id);
+  await clearRoomPresence(room.id);
+  await replaceFiles(room.id, []);
+  await updateRoom(room.id, { workspaceMode: "virtual", rootName: null });
+  emit(
+    room.id,
+    "workspace_reset",
+    { files: [], rootName: null, mode: "virtual" },
+    {},
+  );
+  log.info("workspace detached without host", {
+    roomId: room.id,
+    removedEntries: previous.length,
+  });
+}
+
 export async function handleBridgeAttach(
   ctx: SocketContext,
   data: ClientPayloads["fs_bridge_attach"],

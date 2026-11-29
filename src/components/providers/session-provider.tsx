@@ -393,6 +393,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
               save.mode === "local-fs"
                 ? `Saved ${save.saved} ${save.saved === 1 ? "file" : "files"} to disk`
                 : "Workspace saved to the session",
+              {
+                description:
+                  save.skipped && save.skipped > 0
+                    ? `${save.skipped} unopened ${save.skipped === 1 ? "file was" : "files were"} left untouched`
+                    : undefined,
+              },
             );
           } else if (save.phase === "partial") {
             toast.warning(
@@ -406,7 +412,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
               },
             );
           } else if (save.phase === "empty") {
-            toast.info("There are no loaded files to save");
+            toast.info("There are no loaded files to save", {
+              description:
+                save.skipped && save.skipped > 0
+                  ? `${save.skipped} unopened ${save.skipped === 1 ? "file was" : "files were"} left untouched`
+                  : undefined,
+            });
           } else if (save.phase === "failed") {
             toast.error("The workspace could not be saved", {
               description:
@@ -477,6 +488,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
             });
             if (action === "lock_room")
               toast.warning("The host locked the room");
+          }
+          if (
+            action === "admit_all" &&
+            typeof payload?.admitted === "number" &&
+            typeof payload?.remaining === "number"
+          ) {
+            toast.warning(
+              `${payload.admitted} admitted; ${payload.remaining} still waiting (the session may be full)`,
+            );
           }
           if (
             action === "toggle_admit_mode" &&

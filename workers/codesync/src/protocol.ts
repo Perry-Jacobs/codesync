@@ -17,9 +17,13 @@ export interface RTCIceServer {
   username?: string;
   credential?: string;
 }
-export const MAX_MESSAGE_BYTES = 480_000;
+export const MAX_MESSAGE_BYTES = 1_000_000;
 /** Maximum workspace text payload carried by the filesystem protocol. */
 export const MAX_CONTENT_CHARS = 400_000;
+/** Maximum base64 length of a Yjs update or snapshot. */
+export const MAX_YJS_PAYLOAD_CHARS = 900_000;
+/** Maximum decoded bytes of one Yjs update (3/4 of the base64 budget). */
+export const MAX_YJS_UPDATE_BYTES = 675_000;
 
 export type Role = "HOST" | "CO_HOST" | "EDITOR" | "VIEWER" | "GUEST";
 export type ParticipantState =
@@ -233,7 +237,13 @@ export interface ServerPayloads {
   kicked: { reason: string };
   room_ended: { reason: "host_ended" | "expired" };
   waiting_room: { waiting: Participant[] };
-  yjs_sync: { fileId: string; update: string; kind: "snapshot" | "diff" };
+  yjs_sync: {
+    fileId: string;
+    update: string;
+    kind: "snapshot" | "diff";
+    /** Server's Yjs state vector after this response, for the client's diff. */
+    stateVector?: string;
+  };
   host_action: {
     action: HostAction;
     actorId: string;
@@ -253,6 +263,8 @@ export interface ServerPayloads {
     total: number;
     saved: number;
     failed: number;
+    /** Files never opened in this session, left untouched on the host disk. */
+    skipped?: number;
     failures: Array<{ path: string; error: string }>;
   };
   file_changed: {
@@ -323,6 +335,7 @@ export const WS_CLOSE = {
   RATE_LIMITED: 4008,
   REPLACED: 4009,
   ROOM_ENDED: 4010,
+  SHUTDOWN: 1001,
 } as const;
 
 export const REACTION_EMOJIS = ["👍", "🎉", "👀", "❓", "🔥"] as const;

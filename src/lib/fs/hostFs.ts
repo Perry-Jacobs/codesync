@@ -163,7 +163,17 @@ export async function readTextFile(
   if (file.size > MAX_FILE_BYTES) {
     throw new Error("File is too large to open in the editor");
   }
-  return { content: await file.text(), mtime: file.lastModified };
+  let content: string;
+  try {
+    // File.text() silently replaces invalid UTF-8 with U+FFFD, so saving the
+    // document would corrupt the original bytes. Reject binary files instead.
+    content = new TextDecoder("utf-8", { fatal: true }).decode(
+      await file.arrayBuffer(),
+    );
+  } catch {
+    throw new Error("File is not valid UTF-8 text");
+  }
+  return { content, mtime: file.lastModified };
 }
 
 export async function writeTextFile(

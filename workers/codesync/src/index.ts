@@ -133,11 +133,9 @@ async function handleRooms(
     return apiError(400, "BAD_REQUEST", "Invalid admitMode");
   }
 
-  const networkIdentity = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  const browserIdentity = request.headers.get("x-codesync-client-id")?.trim();
-  const identity = browserIdentity
-    ? `browser:${networkIdentity}:${browserIdentity.slice(0, 128)}`
-    : `network:${networkIdentity}`;
+  // Cloudflare sets CF-Connecting-IP; a client-supplied id must not be able to
+  // mint a fresh creation bucket by rotating a header.
+  const identity = `network:${request.headers.get("CF-Connecting-IP") ?? "unknown"}`;
   const limit = integerEnv(env.ROOM_CREATE_LIMIT, 30);
   const windowSeconds = integerEnv(env.ROOM_CREATE_WINDOW_SECONDS, 600);
   const rate = await checkRateLimit(env, identity, limit, windowSeconds * 1000);
@@ -202,6 +200,10 @@ async function roomInfo(env: Env, key: string): Promise<Response> {
       "UNAVAILABLE",
       "Session storage is temporarily unavailable",
     );
+  // Match the Node API: an ended key stays lookupable but reports 410, so the
+  // join page can distinguish "expired/ended" from "never existed".
+  if (info.status === "ended")
+    return apiError(410, "GONE", "The host ended this session");
   return json(info);
 }
 

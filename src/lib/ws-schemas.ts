@@ -8,6 +8,7 @@ export {
 import {
   MAX_CONTENT_CHARS,
   MAX_MESSAGE_BYTES,
+  MAX_YJS_PAYLOAD_CHARS,
   PROTOCOL_VERSION,
   REACTION_EMOJIS,
   type ClientMessage,
@@ -16,7 +17,6 @@ import {
 
 const FILE_ID_RE = /^f_[A-Za-z0-9_-]{10,32}$/;
 const ROOM_KEY_RE = /^zk-[A-Za-z0-9_-]{18}$/;
-const MAX_UPDATE_CHARS = 280_000; // ~210 KB of binary once decoded
 
 const fileId = z.string().regex(FILE_ID_RE, "invalid file id");
 const relativePath = z
@@ -115,14 +115,17 @@ const messageSchema = z.discriminatedUnion("type", [
   z.object({
     ...envelope,
     type: z.literal("yjs_update"),
-    data: z.object({ fileId, update: z.string().min(4).max(MAX_UPDATE_CHARS) }),
+    data: z.object({
+      fileId,
+      update: z.string().min(4).max(MAX_YJS_PAYLOAD_CHARS),
+    }),
   }),
   z.object({
     ...envelope,
     type: z.literal("yjs_sync_request"),
     data: z.object({
       fileId,
-      stateVector: z.string().max(MAX_UPDATE_CHARS).optional(),
+      stateVector: z.string().max(MAX_YJS_PAYLOAD_CHARS).optional(),
     }),
   }),
   z.object({ ...envelope, type: z.literal("cursor_move"), data: cursor }),
@@ -267,7 +270,7 @@ export function parseClientMessage(raw: string): ParseClientMessageResult {
     return {
       ok: false,
       code: "PAYLOAD_TOO_LARGE",
-      detail: "frame exceeds 480k bytes",
+      detail: `frame exceeds ${MAX_MESSAGE_BYTES} bytes`,
     };
   }
   let parsedJson: unknown;

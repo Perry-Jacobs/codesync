@@ -137,17 +137,25 @@ function rtcConfig(): { iceServers: RTCIceServer[]; maxBitrateKbps: number } {
 
 function clientIdentity(request: IncomingMessage, trustProxy: boolean): string {
   let networkIdentity = request.socket.remoteAddress ?? "unknown";
-  if (trustProxy) {
+  if (trustProxy && getEnv().TRUST_PROXY_HOPS > 0) {
     const forwarded = request.headers["x-forwarded-for"];
-    const first = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (first) networkIdentity = first.split(",", 1)[0].trim();
+    const list = Array.isArray(forwarded) ? forwarded.join(",") : forwarded;
+    if (list) {
+      // The client supplies the leftmost entries; each trusted proxy appends
+      // the address it actually saw. Skip exactly the trusted hop count so a
+      // spoofed prefix cannot rotate the rate-limit bucket.
+      const parts = list
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        const index = Math.max(0, parts.length - getEnv().TRUST_PROXY_HOPS);
+        networkIdentity = parts[index];
+      }
+    }
   }
-
-  const header = request.headers["x-codesync-client-id"];
-  const browserIdentity = Array.isArray(header) ? header[0] : header;
-  if (browserIdentity?.trim()) {
-    return `browser:${networkIdentity}:${browserIdentity.trim().slice(0, 128)}`;
-  }
+  // Limit by network identity only. A client-controlled id must not be able
+  // to mint a fresh bucket on every request.
   return `network:${networkIdentity}`;
 }
 
@@ -165,7 +173,8 @@ async function readBody(request: IncomingMessage): Promise<string> {
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > 16 * 1024) throw new BodyTooLargeError("Request body is too large");
+    if (size > 16 * 1024)
+      throw new BodyTooLargeError("Request body is too large");
     chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString("utf8");

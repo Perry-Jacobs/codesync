@@ -6,6 +6,7 @@ export interface Env {
   MAX_PARTICIPANTS?: string;
   ROOM_CREATE_LIMIT?: string;
   ROOM_CREATE_WINDOW_SECONDS?: string;
+  ROOM_TTL_SECONDS?: string;
   STUN_SERVERS?: string;
   TURN_SERVER?: string;
   TURN_SECRET?: string;

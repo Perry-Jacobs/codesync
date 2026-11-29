@@ -10,7 +10,7 @@ import { getEnv } from "@/lib/env";
 import { createLogger } from "../logger";
 import { createSocketContext, type SocketContext } from "./connection";
 import { routeMessage } from "./router";
-import { detachSocket } from "./handlers/room";
+import { detachSocket, startHostDetachSweeper } from "./handlers/room";
 import { initBus, shutdownBus } from "./broadcast";
 import { flushAll, liveDocCount } from "../yjs/store";
 import { publishFsCancellation, rejectRoomRequests } from "../fs/pending";
@@ -44,9 +44,19 @@ function clientIp(
   header: string | string[] | undefined,
   fallback: string | undefined,
 ): string {
-  if (getEnv().TRUST_PROXY_HEADERS === "true") {
-    const forwarded = Array.isArray(header) ? header[0] : header;
-    if (forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
+  const hops = getEnv().TRUST_PROXY_HOPS;
+  if (getEnv().TRUST_PROXY_HEADERS === "true" && hops > 0) {
+    const forwarded = Array.isArray(header) ? header.join(",") : header;
+    if (forwarded) {
+      // Same rule as the HTTP API: skip exactly the configured trusted hops.
+      const parts = forwarded
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        return parts[Math.max(0, parts.length - hops)];
+      }
+    }
   }
   return fallback ?? "unknown";
 }
@@ -56,6 +66,7 @@ export async function startGateway(
 ): Promise<Gateway> {
   const env = getEnv();
   await initBus();
+  const stopHostDetachSweeper = startHostDetachSweeper();
 
   const sharedSinglePort = Boolean(
     sharedHttpServer && env.WS_PORT === env.PORT,
@@ -266,6 +277,7 @@ export async function startGateway(
     port: env.WS_PORT,
     async close() {
       clearInterval(heartbeat);
+      stopHostDetachSweeper();
       for (const [ws, ctx] of contexts) {
         ctx.send("error", {
           code: "INTERNAL",

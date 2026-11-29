@@ -184,6 +184,24 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
     setHostFolderConnected(false);
   }, [roomKey, sessionEpoch, setHostFolderConnected]);
 
+  // Tell the gateway when this hook unmounts with a folder still bound.
+  // Otherwise the room stays in local-fs mode and every guest fs_request waits
+  // for a host that is no longer there.
+  useEffect(() => {
+    return () => {
+      if (!rootRef.current || rootScopeRef.current !== scopeRef.current) return;
+      try {
+        send("fs_bridge_attach", {
+          connected: false,
+          rootName: "",
+          snapshot: [],
+        });
+      } catch {
+        // The socket may already be closing; the server sees the disconnect.
+      }
+    };
+  }, [send]);
+
   // Answer disk requests from the gateway.
   useEffect(() => {
     if (!isHost) return;

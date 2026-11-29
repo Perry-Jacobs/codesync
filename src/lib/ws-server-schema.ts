@@ -1,9 +1,11 @@
 import { z } from "zod";
 import {
   MAX_CONTENT_CHARS,
+  MAX_YJS_PAYLOAD_CHARS,
   PROTOCOL_VERSION,
   REACTION_EMOJIS,
   type ServerMessage,
+  type ServerType,
 } from "./ws-protocol";
 
 const COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
@@ -207,8 +209,9 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("yjs_sync"),
     data: z.object({
       fileId: z.string().regex(FILE_ID_RE),
-      update: z.string().min(1).max(MAX_CONTENT_CHARS),
+      update: z.string().min(1).max(MAX_YJS_PAYLOAD_CHARS),
       kind: z.enum(["snapshot", "diff"]),
+      stateVector: z.string().max(MAX_YJS_PAYLOAD_CHARS).optional(),
     }),
   }),
   z.object({
@@ -236,6 +239,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
       total: z.number().int().nonnegative(),
       saved: z.number().int().nonnegative(),
       failed: z.number().int().nonnegative(),
+      skipped: z.number().int().nonnegative().optional(),
       failures: z
         .array(
           z.object({
@@ -349,6 +353,17 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export type ParsedServerMessage = z.infer<typeof serverMessageSchema>;
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+type Expect<T extends true> = T;
+
+// Adding an outbound message to the protocol without a schema fails tsc.
+export type _ServerSchemaCoversProtocol = Expect<
+  Equal<ParsedServerMessage["type"], ServerType>
+>;
 
 export function parseServerMessage(
   raw: string,

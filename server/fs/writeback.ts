@@ -25,6 +25,8 @@ export interface WorkspaceFlushResult {
   total: number;
   saved: number;
   failed: number;
+  /** Local files with no loaded document; intentionally left untouched. */
+  skipped: number;
   failures: WorkspaceWriteFailure[];
 }
 
@@ -149,17 +151,26 @@ export async function flushWorkspaceToDisk(
       total: 0,
       saved: 0,
       failed: 0,
+      skipped: 0,
       failures: [],
     };
   }
 
   const files = await listFiles(roomId);
+  const fileCount = files.filter((file) => file.kind === "file").length;
   const loadedFiles = files.filter(
     (file) =>
       file.kind === "file" && readPlainText(roomId, file.fileId) !== null,
   );
   if (loadedFiles.length === 0) {
-    return { status: "empty", total: 0, saved: 0, failed: 0, failures: [] };
+    return {
+      status: "empty",
+      total: 0,
+      saved: 0,
+      failed: 0,
+      skipped: fileCount,
+      failures: [],
+    };
   }
 
   const results = await Promise.all(
@@ -179,6 +190,7 @@ export async function flushWorkspaceToDisk(
     total: results.length,
     saved,
     failed: failures.length,
+    skipped: fileCount - loadedFiles.length,
     failures,
   };
 }

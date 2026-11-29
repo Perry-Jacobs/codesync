@@ -49,7 +49,9 @@ export async function withRoomLock<T>(
   }
 }
 
-const touchState = new Map<string, number>();
+const TOUCH_ACTIVITY_MS = 15_000;
+const TOUCH_TTL_MS = 60_000;
+const touchState = new Map<string, { activityAt: number; ttlAt: number }>();
 
 function parseRoom(raw: string | null): RoomRecord | null {
   if (!raw) return null;
@@ -274,33 +276,45 @@ export async function transferHost(
   }
 }
 
-/** Refreshes key TTLs at most once per minute per room while sockets are alive. */
+/**
+ * Refreshes lastActivityAt every 15s and key TTLs every 60s while sockets are
+ * alive. The timestamp is written through the merging Lua script so a
+ * concurrent gateway cannot be overwritten by a stale whole-room snapshot.
+ */
 export async function touchRoom(roomId: string): Promise<void> {
   const now = Date.now();
-  const last = touchState.get(roomId) ?? 0;
-  if (now - last < 60_000) return;
-  touchState.set(roomId, now);
-  const ttl = getEnv().roomTtlSeconds;
-  const redis = getRedis();
-  const multi = redis.multi();
-  const tracked = await redis.smembers(keys.roomKeys(roomId));
-  for (const key of tracked) multi.expire(key, ttl);
-  await multi.exec();
+  const previous = touchState.get(roomId) ?? { activityAt: 0, ttlAt: 0 };
+  const next = { ...previous };
+  if (now - previous.activityAt >= TOUCH_ACTIVITY_MS) {
+    next.activityAt = now;
+    await updateRoom(roomId, {}).catch(() => null);
+  }
+  if (now - previous.ttlAt >= TOUCH_TTL_MS) {
+    next.ttlAt = now;
+    const ttl = getEnv().roomTtlSeconds;
+    const redis = getRedis();
+    const multi = redis.multi();
+    const tracked = await redis.smembers(keys.roomKeys(roomId));
+    for (const key of tracked) multi.expire(key, ttl);
+    await multi.exec();
+  }
+  touchState.set(roomId, next);
 }
 
 export async function scheduleRoomExpiry(roomId: string): Promise<void> {
   touchState.delete(roomId);
-  const room = await getRoom(roomId);
-  if (!room) return;
+  // Record the final activity through the merging Lua so the room's timestamp
+  // is exact at disconnect rather than lagging up to the 60s touch interval.
+  // A transient write failure must not skip the TTL refresh below.
+  await updateRoom(roomId, {}).catch(() => null);
   const redis = getRedis();
   const tracked = await redis.smembers(keys.roomKeys(roomId));
+  if (tracked.length === 0) return;
   const multi = redis.multi();
   for (const key of tracked) multi.expire(key, getEnv().roomTtlSeconds);
-  multi.set(
-    keys.room(roomId),
-    JSON.stringify({ ...room, lastActivityAt: Date.now() }),
-    "KEEPTTL",
-  );
+  // updateRoom merges only the activity timestamp against the current record,
+  // so a concurrent recreate cannot be rolled back to an older snapshot. The
+  // remaining work is just refreshing TTLs after the last socket disconnects.
   await multi.exec();
 }
 
@@ -312,7 +326,8 @@ export async function reviveRoom(roomId: string): Promise<void> {
   const multi = redis.multi();
   for (const key of tracked) multi.expire(key, ttl);
   await multi.exec();
-  touchState.set(roomId, Date.now());
+  const now = Date.now();
+  touchState.set(roomId, { activityAt: now, ttlAt: now });
 }
 
 export async function listParticipants(

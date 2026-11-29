@@ -37,6 +37,7 @@
     "MAX_PARTICIPANTS": "8",
     "ROOM_CREATE_LIMIT": "30",
     "ROOM_CREATE_WINDOW_SECONDS": "600",
+    "ROOM_TTL_SECONDS": "3600",
     "STUN_SERVERS": "stun:stun.l.google.com:19302",
   },
 }

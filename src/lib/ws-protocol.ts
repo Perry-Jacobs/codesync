@@ -4,9 +4,24 @@
  */
 
 export const PROTOCOL_VERSION = 1 as const;
-export const MAX_MESSAGE_BYTES = 480_000;
+/**
+ * Hard ceiling for a single WebSocket frame. Must stay below the Cloudflare
+ * Workers 1 MiB WebSocket message limit, because the same protocol is served
+ * by both the Node gateway and the Worker DO gateway.
+ */
+export const MAX_MESSAGE_BYTES = 1_000_000;
 /** Maximum workspace text payload carried by the filesystem protocol. */
 export const MAX_CONTENT_CHARS = 400_000;
+/**
+ * Maximum base64 length of a Yjs update or snapshot. A 400k-character ASCII
+ * document encodes to roughly 533k base64 characters, so this budget keeps
+ * full-state publishes and snapshots inside MAX_MESSAGE_BYTES while staying
+ * well clear of the 1 MiB transport limit. Updates are base64, so the decoded
+ * binary budget is 3/4 of this value (~675 KB).
+ */
+export const MAX_YJS_PAYLOAD_CHARS = 900_000;
+/** Maximum decoded bytes of one Yjs update (3/4 of the base64 budget). */
+export const MAX_YJS_UPDATE_BYTES = 675_000;
 export const WS_HEARTBEAT_MS = 25_000;
 export const AUTH_TIMEOUT_MS = 15_000;
 
@@ -222,7 +237,13 @@ export interface ServerPayloads {
   kicked: { reason: string };
   room_ended: { reason: "host_ended" | "expired" };
   waiting_room: { waiting: Participant[] };
-  yjs_sync: { fileId: string; update: string; kind: "snapshot" | "diff" };
+  yjs_sync: {
+    fileId: string;
+    update: string;
+    kind: "snapshot" | "diff";
+    /** Server's Yjs state vector after this response, for the client's diff. */
+    stateVector?: string;
+  };
   host_action: {
     action: HostAction;
     actorId: string;
@@ -242,6 +263,8 @@ export interface ServerPayloads {
     total: number;
     saved: number;
     failed: number;
+    /** Files never opened in this session, left untouched on the host disk. */
+    skipped?: number;
     failures: Array<{ path: string; error: string }>;
   };
   file_changed: {

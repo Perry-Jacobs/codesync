@@ -87,6 +87,11 @@ export function encodeStateVector(doc: Y.Doc): string {
   return toBase64(Y.encodeStateVector(doc));
 }
 
+/** Encodes only the operations the server has not seen yet. */
+export function encodeDiffFromVector(doc: Y.Doc, stateVector: string): string {
+  return toBase64(Y.encodeStateAsUpdate(doc, fromBase64(stateVector)));
+}
+
 export function applyRemoteUpdate(doc: Y.Doc, update: string): void {
   Y.applyUpdate(doc, fromBase64(update), "remote");
 }

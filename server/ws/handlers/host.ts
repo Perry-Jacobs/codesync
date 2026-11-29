@@ -31,7 +31,6 @@ import { createLogger } from "../../logger";
 import {
   closeRoomSockets,
   emit,
-  findSocket,
   refreshSocketParticipant,
   sendToParticipant,
 } from "../broadcast";
@@ -166,12 +165,15 @@ async function denyParticipant(
   if (!next) throw new WsError("CONFLICT", "Participant no longer exists");
   await dequeueWaiting(room.id, next.id);
   if (target.socketId) {
-    const socket = findSocket(room.id, target.socketId);
-    if (socket) {
-      socket.send("denied", { reason: "The host denied your request to join" });
-      socket.unbind();
-      setTimeout(() => socket.close(4003, "Denied by host"), 120);
-    }
+    emit(
+      room.id,
+      "denied",
+      { reason: "The host denied your request to join" },
+      {
+        targetParticipantId: next.id,
+        closeWith: { code: 4003, reason: "Denied by host" },
+      },
+    );
   }
   await notifyWaiting(room.id);
 }
@@ -193,15 +195,15 @@ async function kickParticipant(
   // A removed participant keeps no cursor behind for the people still editing.
   clearParticipant(room.id, target.id);
   if (target.socketId) {
-    const socket = findSocket(room.id, target.socketId);
-    if (socket) {
-      socket.send("kicked", { reason });
-      socket.unbind();
-      setTimeout(
-        () => socket.close(WS_CLOSE.FORBIDDEN, "Removed by host"),
-        120,
-      );
-    }
+    emit(
+      room.id,
+      "kicked",
+      { reason },
+      {
+        targetParticipantId: next.id,
+        closeWith: { code: WS_CLOSE.FORBIDDEN, reason: "Removed by host" },
+      },
+    );
   }
   emit(
     room.id,
@@ -261,9 +263,23 @@ export async function handleHostAction(
     case "admit_all": {
       requireCapability("admit");
       const waiting = await listWaiting(room.id);
+      let admitted = 0;
       for (const candidate of waiting) {
-        const admitted = await admitParticipant(room, candidate, "VIEWER");
-        if (!admitted) break;
+        // A false result means the room filled up. Stop instead of retrying
+        // every remaining candidate against a full room, and report the
+        // partial success with the exact number still queued.
+        if (!(await admitParticipant(room, candidate, "VIEWER"))) break;
+        admitted += 1;
+      }
+      const remaining = waiting.length - admitted;
+      if (remaining > 0) {
+        // Admissions already happened, so report the partial result instead of
+        // throwing and making the host think nothing was admitted.
+        sendToParticipant(room.id, actor.id, "host_action", {
+          action: "admit_all",
+          actorId: actor.id,
+          payload: { admitted, remaining },
+        });
       }
       break;
     }
@@ -515,6 +531,7 @@ export async function handleHostAction(
           total: result.total,
           saved: result.saved,
           failed: result.failed,
+          skipped: result.skipped,
           failures: result.failures,
         });
       } else {

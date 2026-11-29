@@ -176,7 +176,8 @@ export class RoomSocketClient {
 
     ws.onopen = () => {
       this.lastSeen = Date.now();
-      this.attempts = 0;
+      // Only a successful admission proves the server is healthy. Resetting on
+      // TCP open made an accept-then-close failure loop at the minimum delay.
       this.admitted = false;
       this.setStatus("open");
       this.sendJoin();
@@ -196,6 +197,7 @@ export class RoomSocketClient {
       const message = parsed.message;
       if (message.type === "admitted") {
         this.admitted = true;
+        this.attempts = 0;
         if (message.data.reconnectToken) {
           this.updateCredentials({
             reconnectToken: message.data.reconnectToken,

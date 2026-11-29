@@ -1,172 +1,19 @@
-/**
- * End-to-end gateway smoke test. Requires Redis and `npm run dev` to be up.
- *
- *   npm run ws:smoke
- *
- * It exercises the parts that are easy to get wrong: host/guest admission,
- * server-side permission enforcement, Yjs convergence, chat, the waiting room
- * and ending a session.
- */
-import { WebSocket } from "ws";
 import * as Y from "yjs";
-import type { ServerMessage, ServerType } from "@/lib/ws-protocol";
+import { createSmokeHarness } from "./lib/ws-smoke-harness";
 
-const APP = process.env.SMOKE_APP_URL ?? "http://localhost:3000";
-const WS = process.env.SMOKE_WS_URL ?? "ws://localhost:3000/ws";
-
-let failures = 0;
-
-function check(condition: unknown, label: string): void {
-  if (condition) {
-    console.log(`  ✓ ${label}`);
-  } else {
-    failures += 1;
-    console.error(`  ✗ ${label}`);
-  }
-}
-
-type Waiter = {
-  type: ServerType;
-  predicate: (message: ServerMessage) => boolean;
-  resolve: (message: ServerMessage) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-};
-
-class Peer {
-  readonly messages: ServerMessage[] = [];
-  readonly waiters: Waiter[] = [];
-
-  constructor(
-    readonly label: string,
-    readonly socket: WebSocket,
-  ) {
-    socket.on("message", (raw: WebSocket.RawData) => {
-      const message = JSON.parse(raw.toString()) as ServerMessage;
-      this.messages.push(message);
-      for (const waiter of [...this.waiters]) {
-        if (waiter.type !== message.type || !waiter.predicate(message))
-          continue;
-        clearTimeout(waiter.timer);
-        this.waiters.splice(this.waiters.indexOf(waiter), 1);
-        waiter.resolve(message);
-      }
-    });
-  }
-
-  static async connect(label: string): Promise<Peer> {
-    const socket = new WebSocket(WS);
-    const peer = new Peer(label, socket);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        socket.terminate();
-        reject(new Error(`${label}: timed out connecting to ${WS}`));
-      }, 6000);
-      socket.once("open", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      socket.once("error", (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-    });
-    return peer;
-  }
-
-  send(type: string, data: unknown): void {
-    this.socket.send(
-      JSON.stringify({
-        v: 1,
-        id: `smoke_${Math.random().toString(36).slice(2)}`,
-        type,
-        ts: Date.now(),
-        data,
-      }),
-    );
-  }
-
-  waitFor<T extends ServerType>(
-    type: T,
-    predicate: (message: Extract<ServerMessage, { type: T }>) => boolean = () =>
-      true,
-    timeoutMs = 6000,
-  ): Promise<Extract<ServerMessage, { type: T }>> {
-    const existing = this.messages.find(
-      (message) => message.type === type && predicate(message as never),
-    );
-    if (existing) {
-      this.messages.splice(this.messages.indexOf(existing), 1);
-      return Promise.resolve(existing as Extract<ServerMessage, { type: T }>);
-    }
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.waiters.splice(
-          this.waiters.findIndex((entry) => entry.timer === timer),
-          1,
-        );
-        reject(new Error(`${this.label}: timed out waiting for ${type}`));
-      }, timeoutMs);
-      this.waiters.push({
-        type,
-        predicate: predicate as never,
-        resolve: resolve as never,
-        reject,
-        timer,
-      });
-    });
-  }
-
-  close(): void {
-    this.socket.close();
-  }
-}
-
-function joinPayload(
-  roomKey: string,
-  displayName: string,
-  hostToken?: string,
-  reconnectToken?: string,
-) {
-  return {
-    roomKey,
-    displayName,
-    hostToken,
-    reconnectToken,
-    media: { mic: false, cam: false },
-    client: { supportsFs: false, appVersion: "smoke" },
-  };
-}
-
-function documentFor(content: string): { doc: Y.Doc; update: string } {
-  const doc = new Y.Doc();
-  doc.getText("content").insert(0, content);
-  const update = Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
-  return { doc, update };
-}
-
-async function createRoom(hostName: string, admitMode: "auto" | "manual") {
-  const response = await fetch(`${APP}/api/rooms`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ hostName, title: "Smoke session", admitMode }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok)
-    throw new Error(
-      `create room failed: ${response.status} ${await response.text()}`,
-    );
-  return (await response.json()) as {
-    roomKey: string;
-    hostToken: string;
-    roomId: string;
-  };
-}
+const harness = createSmokeHarness({
+  appUrl: process.env.SMOKE_APP_URL ?? "http://localhost:3000",
+  wsUrl: process.env.SMOKE_WS_URL ?? "ws://localhost:3000/ws",
+  idPrefix: "smoke",
+  timeoutMs: 6000,
+  appVersion: "smoke",
+});
+const { Peer, check, joinPayload, documentFor, createRoom } = harness;
 
 async function main(): Promise<void> {
   console.log("\n[1] create + auto-admitted guest");
   const room = await createRoom("Smoke Host", "auto");
-  const host = await Peer.connect("host");
+  const host = await Peer.connect("host", room.roomKey);
   host.send(
     "join_room",
     joinPayload(room.roomKey, "Smoke Host", room.hostToken),
@@ -176,7 +23,7 @@ async function main(): Promise<void> {
   check(hostState.data.self.role === "HOST", "host is HOST");
   check(hostState.data.files.length === 0, "workspace starts empty");
 
-  const rapid = await Peer.connect("rapid-chat");
+  const rapid = await Peer.connect("rapid-chat", room.roomKey);
   rapid.send("join_room", joinPayload(room.roomKey, "Rapid Chat"));
   rapid.send("chat_send", {
     body: "chat sent immediately after join",
@@ -191,7 +38,7 @@ async function main(): Promise<void> {
   check(Boolean(rapidChat), "chat sent immediately after join is delivered");
   rapid.close();
 
-  const guest = await Peer.connect("guest");
+  const guest = await Peer.connect("guest", room.roomKey);
   guest.send("join_room", joinPayload(room.roomKey, "Smoke Guest"));
   const guestState = await guest.waitFor("room_state");
   const guestAdmission = await guest.waitFor("admitted");
@@ -295,14 +142,14 @@ async function main(): Promise<void> {
 
   console.log("\n[6] waiting room");
   const manual = await createRoom("Manual Host", "manual");
-  const manualHost = await Peer.connect("manual-host");
+  const manualHost = await Peer.connect("manual-host", manual.roomKey);
   manualHost.send(
     "join_room",
     joinPayload(manual.roomKey, "Manual Host", manual.hostToken),
   );
   await manualHost.waitFor("admitted");
 
-  const waiting = await Peer.connect("waiting-guest");
+  const waiting = await Peer.connect("waiting-guest", manual.roomKey);
   waiting.send("join_room", joinPayload(manual.roomKey, "Waiting Guest"));
   const waitingState = await waiting.waitFor("room_state");
   check(
@@ -350,7 +197,7 @@ async function main(): Promise<void> {
 
   console.log("\n[7] locked room rejects new participants");
   const locked = await createRoom("Locked Host", "auto");
-  const lockedHost = await Peer.connect("locked-host");
+  const lockedHost = await Peer.connect("locked-host", locked.roomKey);
   lockedHost.send(
     "join_room",
     joinPayload(locked.roomKey, "Locked Host", locked.hostToken),
@@ -361,7 +208,7 @@ async function main(): Promise<void> {
     "host_action",
     (message) => message.data.action === "lock_room",
   );
-  const blocked = await Peer.connect("blocked-guest");
+  const blocked = await Peer.connect("blocked-guest", locked.roomKey);
   blocked.send("join_room", joinPayload(locked.roomKey, "Blocked Guest"));
   const lockedError = await blocked.waitFor(
     "error",
@@ -377,7 +224,10 @@ async function main(): Promise<void> {
   console.log("\n[8] terminal participant state is immutable");
   host.send("host_action", { action: "kick", targetId: guestId });
   await guest.waitFor("kicked");
-  const revokedReconnect = await Peer.connect("revoked-reconnect");
+  const revokedReconnect = await Peer.connect(
+    "revoked-reconnect",
+    room.roomKey,
+  );
   revokedReconnect.send(
     "join_room",
     joinPayload(
@@ -397,26 +247,37 @@ async function main(): Promise<void> {
   );
   revokedReconnect.close();
 
-  const prefix =
-    process.env.SMOKE_REDIS_KEY_PREFIX ?? process.env.REDIS_KEY_PREFIX ?? "";
-  process.env.REDIS_KEY_PREFIX = prefix;
-  const { getParticipant, updateParticipant } =
-    await import("../server/rooms/repository");
-  const staleUpdate = await updateParticipant(room.roomId, guestId, {
-    mic: true,
-    canSpeak: true,
-  });
-  const removed = await getParticipant(room.roomId, guestId);
-  check(staleUpdate === null, "stale update cannot mutate removed participant");
-  check(removed?.state === "REMOVED", "removed participant stays removed");
+  // The stale-write assertion reaches directly into the Node Redis repository.
+  // Skip it when exercising the Worker backend, where Redis is not present;
+  // the Worker's terminal-state rule is covered by its own room tests.
+  if (process.env.SMOKE_BACKEND !== "worker") {
+    const prefix =
+      process.env.SMOKE_REDIS_KEY_PREFIX ?? process.env.REDIS_KEY_PREFIX ?? "";
+    process.env.REDIS_KEY_PREFIX = prefix;
+    const { getParticipant, updateParticipant } =
+      await import("../server/rooms/repository");
+    const staleUpdate = await updateParticipant(room.roomId, guestId, {
+      mic: true,
+      canSpeak: true,
+    });
+    const removed = await getParticipant(room.roomId, guestId);
+    check(
+      staleUpdate === null,
+      "stale update cannot mutate removed participant",
+    );
+    check(removed?.state === "REMOVED", "removed participant stays removed");
+  }
 
   console.log("\n[9] end session");
   host.send("host_action", { action: "end_session" });
   const ended = await host.waitFor("room_ended");
   check(ended.data.reason === "host_ended", "host was told the session ended");
-  const endedLookup = await fetch(`${APP}/api/rooms/${room.roomKey}`, {
-    signal: AbortSignal.timeout(8000),
-  });
+  const endedLookup = await fetch(
+    `${harness.appUrl}/api/rooms/${room.roomKey}`,
+    {
+      signal: AbortSignal.timeout(8000),
+    },
+  );
   check(endedLookup.status === 410, "ended key lookup returns 410");
 
   host.close();
@@ -425,11 +286,11 @@ async function main(): Promise<void> {
   waiting.close();
 
   console.log(
-    failures === 0
+    harness.failures === 0
       ? "\nAll smoke checks passed.\n"
-      : `\n${failures} check(s) failed.\n`,
+      : `\n${harness.failures} check(s) failed.\n`,
   );
-  process.exit(failures === 0 ? 0 : 1);
+  process.exit(harness.failures === 0 ? 0 : 1);
 }
 
 main().catch((error: unknown) => {

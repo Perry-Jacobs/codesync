@@ -9,8 +9,10 @@ import {
   hasCapability,
 } from "./acl";
 import { base64ToBytes, randomToken, safeEqual, sha256Hex } from "./crypto";
-import type { Env } from "./env";
+import { integerEnv, type Env } from "./env";
 import {
+  MAX_YJS_PAYLOAD_CHARS,
+  MAX_YJS_UPDATE_BYTES,
   PROTOCOL_VERSION,
   WS_CLOSE,
   type ChatMessage,
@@ -96,6 +98,8 @@ interface DurableRoomState {
 interface SocketAttachment {
   socketId: string;
   participantId?: string;
+  /** Auth deadline; each socket gets its own instead of sharing one alarm. */
+  authDeadline?: number;
   files: string[];
   messageCount: number;
   rateStartedAt: number;
@@ -122,6 +126,29 @@ interface FsResponse {
 }
 
 const STATE_KEY = "room-state";
+const HOST_DETACH_KEY = "host-detach-at";
+const HOST_WRITE_RETRY_MS = 30_000;
+const ENDED_PURGE_MS = 60_000;
+
+type PendingHostWrite = {
+  actorId: string;
+  fileId: string;
+  path: string;
+};
+
+type PendingYjsUpdate = {
+  update: string;
+  actorId: string;
+  socketId: string;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+
+const YJS_BATCH_DELAY_MS = 15;
+const YJS_BATCH_MAX = 32;
+const HOST_DETACH_GRACE_MS = 30_000;
+const PENDING_WRITES_KEY = "pending-host-writes";
+const HOST_WRITE_DEBOUNCE_MS = 750;
 const MAX_CHAT_MESSAGES = 200;
 const FS_TIMEOUT_MS = 8_000;
 const MESSAGE_RATE_LIMIT = 240;
@@ -141,6 +168,53 @@ export class RoomDurableObject {
     string,
     ReturnType<typeof setTimeout>
   >();
+  /**
+   * Debounced host-disk writes for local-fs documents. A timer can be lost if
+   * the DO hibernates, but the authoritative text stays in the Document DO, so
+   * an explicit save (or the next edit) writes it again.
+   */
+  private readonly pendingHostWrites = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setTimeout>;
+      actorId: string;
+      file: FileMeta;
+    }
+  >();
+  /** Short per-file queues collapse a typing burst into one Document DO call. */
+  private readonly pendingYjsUpdates = new Map<
+    string,
+    {
+      items: PendingYjsUpdate[];
+      timer: ReturnType<typeof setTimeout> | null;
+      draining: Promise<void> | null;
+    }
+  >();
+
+  // Persisted alongside the timers so hibernation does not drop the last
+  // second of host-disk writes; the alarm flushes whatever is left.
+  private async persistPendingHostWrites(
+    extra: PendingHostWrite[] = [],
+  ): Promise<void> {
+    // Keep failures already taken off the in-memory map (for example after an
+    // alarm flush failed because the host was offline). A live entry for the
+    // same file wins because it has newer metadata/content.
+    const pendingByFile = new Map<string, PendingHostWrite>();
+    for (const item of extra) pendingByFile.set(item.fileId, item);
+    for (const { actorId, file } of this.pendingHostWrites.values()) {
+      pendingByFile.set(file.fileId, {
+        actorId,
+        fileId: file.fileId,
+        path: file.path,
+      });
+    }
+    const pending = [...pendingByFile.values()];
+    if (pending.length === 0) {
+      await this.ctx.storage.delete(PENDING_WRITES_KEY);
+    } else {
+      await this.ctx.storage.put(PENDING_WRITES_KEY, pending);
+    }
+  }
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -286,16 +360,149 @@ export class RoomDurableObject {
           reason: "dropped",
         });
       }
+      await this.scheduleHostDetach(participantId);
+      // Arm the room TTL from the last disconnect. The alarm also owns auth
+      // deadlines, so scheduleAlarmAt keeps whichever comes first.
+      this.scheduleExpiryAlarm(Date.now());
     }
   }
 
   async alarm(): Promise<void> {
+    const now = Date.now();
+    let next: number | null = null;
     for (const webSocket of this.ctx.getWebSockets()) {
       const attachment = this.attachment(webSocket);
-      if (!attachment.participantId) {
+      if (attachment.participantId) continue;
+      const deadline = attachment.authDeadline ?? now;
+      if (now >= deadline) {
         webSocket.close(WS_CLOSE.AUTH_TIMEOUT, "Authentication timeout");
+      } else if (next === null || deadline < next) {
+        next = deadline;
       }
     }
+
+    // Flush host-disk writes that were pending when the object hibernated.
+    const persistedWrites =
+      await this.ctx.storage.get<
+        Array<{ actorId: string; fileId: string; path: string }>
+      >(PENDING_WRITES_KEY);
+    if (persistedWrites?.length) {
+      const failedWrites: PendingHostWrite[] = [];
+      for (const item of persistedWrites) {
+        const entry = this.pendingHostWrites.get(item.fileId);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pendingHostWrites.delete(item.fileId);
+        }
+        try {
+          await this.flushHostWrite(item.actorId, item);
+        } catch {
+          // The text is still durable in the Document DO, but keep the pending
+          // record instead of deleting it: a host that reconnects later must
+          // still receive the write.
+          failedWrites.push(item);
+        }
+      }
+      await this.persistPendingHostWrites(failedWrites);
+      if (failedWrites.length > 0) {
+        const retryAt = Date.now() + HOST_WRITE_RETRY_MS;
+        next = next === null ? retryAt : Math.min(next, retryAt);
+      }
+    }
+    if (this.pendingHostWrites.size > 0) {
+      const flushAt = Date.now() + HOST_WRITE_DEBOUNCE_MS;
+      next = next === null ? flushAt : Math.min(next, flushAt);
+    }
+
+    const state = await this.readState();
+    if (state) {
+      const detachAt = await this.ctx.storage.get<number>(HOST_DETACH_KEY);
+      if (detachAt !== undefined) {
+        if (now >= detachAt) {
+          await this.ctx.storage.delete(HOST_DETACH_KEY);
+          const host = state.participants[state.room.hostParticipantId];
+          const live = this.ctx
+            .getWebSockets()
+            .some(
+              (webSocket) =>
+                this.attachment(webSocket).participantId === host?.id,
+            );
+          if (state.room.workspaceMode === "local-fs" && !live) {
+            await this.resetWorkspaceToVirtual();
+          }
+        } else if (next === null || detachAt < next) {
+          next = detachAt;
+        }
+      }
+      if (state.room.status === "ended") {
+        // Keep a short tombstone so the key lookup can return 410 instead of
+        // 404 immediately after the host ends the session. Node keeps the
+        // room record for 60s before purging it.
+        const purgeAt = state.room.lastActivityAt + ENDED_PURGE_MS;
+        if (now >= purgeAt) {
+          await this.purgeExpiredRoom(state);
+          return;
+        }
+        if (next === null || purgeAt < next) next = purgeAt;
+        if (next !== null) await this.ctx.storage.setAlarm(next);
+        return;
+      }
+      const ttl = integerEnv(this.env.ROOM_TTL_SECONDS, 3600) * 1000;
+      const expiry = state.room.lastActivityAt + ttl;
+      const sockets = this.ctx.getWebSockets().length;
+      if (sockets === 0 && now >= expiry) {
+        await this.purgeExpiredRoom(state);
+        return;
+      }
+      // While sockets are connected the room stays alive; check again after
+      // another TTL instead of re-arming an already-expired deadline.
+      const candidate = sockets === 0 ? expiry : now + ttl;
+      if (next === null || candidate < next) next = candidate;
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
+  }
+
+  private async purgeExpiredRoom(state: DurableRoomState): Promise<void> {
+    await this.clearPendingHostWrites();
+    await Promise.allSettled(
+      state.files
+        .filter((entry) => entry.kind === "file")
+        .map(async (entry) => {
+          await this.flushYjsUpdates(entry.fileId);
+          return this.documentRequest(entry.fileId, "DELETE", "/delete");
+        }),
+    );
+    for (const { resolve, timer } of this.pendingResponses.values()) {
+      clearTimeout(timer);
+      resolve({ ok: false, error: "This session has expired" });
+    }
+    this.pendingResponses.clear();
+    await this.ctx.storage.deleteAll();
+  }
+
+  private async scheduleAlarmAt(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || at < current) await this.ctx.storage.setAlarm(at);
+  }
+
+  private scheduleExpiryAlarm(lastActivityAt: number): void {
+    const ttl = integerEnv(this.env.ROOM_TTL_SECONDS, 3600) * 1000;
+    void this.scheduleAlarmAt(lastActivityAt + ttl).catch(() => undefined);
+  }
+
+  private async scheduleHostDetach(hostId: string): Promise<void> {
+    const state = await this.readState();
+    if (
+      !state ||
+      state.room.status === "ended" ||
+      state.room.hostParticipantId !== hostId ||
+      state.room.workspaceMode !== "local-fs"
+    ) {
+      return;
+    }
+    const at = Date.now() + HOST_DETACH_GRACE_MS;
+    await this.ctx.storage.put(HOST_DETACH_KEY, at);
+    await this.scheduleAlarmAt(at);
   }
 
   private acceptWebSocket(request: Request, url: URL): Response {
@@ -315,8 +522,9 @@ export class RoomDurableObject {
       rateStartedAt: Date.now(),
       chatCount: 0,
       chatWindowStart: 0,
+      authDeadline: Date.now() + 15_000,
     } satisfies SocketAttachment);
-    void this.ctx.storage.setAlarm(Date.now() + 15_000);
+    void this.scheduleAlarmAt(Date.now() + 15_000).catch(() => undefined);
     void request;
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -387,6 +595,7 @@ export class RoomDurableObject {
     });
     if (!created)
       return json({ error: "Room already exists", code: "CONFLICT" }, 409);
+    this.scheduleExpiryAlarm(now);
     return json({
       roomKey: room.key,
       roomId: room.id,
@@ -573,7 +782,16 @@ export class RoomDurableObject {
         // reopened the room after losing the tab's reconnect token.
         const candidate =
           current.participants[current.hostCredential.participantId];
-        if (candidate?.state === "ADMITTED") participant = candidate;
+        // LEFT is a soft state: the host token is authoritative and must be
+        // able to reclaim the existing host record (Node has the same rule).
+        if (
+          candidate &&
+          candidate.state !== "REMOVED" &&
+          candidate.state !== "DENIED"
+        ) {
+          candidate.state = "ADMITTED";
+          participant = candidate;
+        }
       }
 
       if (participant) {
@@ -686,6 +904,10 @@ export class RoomDurableObject {
       };
     });
 
+    if (outcome.participant.role === "HOST") {
+      await this.ctx.storage.delete(HOST_DETACH_KEY);
+    }
+
     const attachmentUpdate = this.attachment(webSocket);
     attachmentUpdate.participantId = outcome.participant.id;
     webSocket.serializeAttachment(attachmentUpdate satisfies SocketAttachment);
@@ -765,6 +987,13 @@ export class RoomDurableObject {
         participantId,
         reason: "left",
       });
+      const state = await this.readState();
+      if (
+        state?.room.hostParticipantId === participantId &&
+        state.room.workspaceMode === "local-fs"
+      ) {
+        await this.resetWorkspaceToVirtual();
+      }
     }
   }
 
@@ -903,6 +1132,64 @@ export class RoomDurableObject {
     });
   }
 
+  /** Coalesces host-disk writes; persistence in the Document DO is separate. */
+  private async scheduleHostWrite(
+    actorId: string,
+    file: FileMeta,
+  ): Promise<void> {
+    const existing = this.pendingHostWrites.get(file.fileId);
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      void this.flushHostWrite(actorId, file)
+        .catch(() => undefined)
+        .finally(() => {
+          const latest = this.pendingHostWrites.get(file.fileId);
+          // A newer keystroke replaced this timer; leave its entry alone.
+          if (latest?.timer === timer) {
+            this.pendingHostWrites.delete(file.fileId);
+            void this.persistPendingHostWrites().catch(() => undefined);
+          }
+        });
+    }, HOST_WRITE_DEBOUNCE_MS);
+    this.pendingHostWrites.set(file.fileId, { timer, actorId, file });
+    if (!existing || existing.file.path !== file.path) {
+      try {
+        await this.persistPendingHostWrites();
+        // Wake a hibernated object so the write is not left only in memory.
+        await this.scheduleAlarmAt(Date.now() + HOST_WRITE_DEBOUNCE_MS);
+      } catch {
+        // A failed auxiliary write must not reject the Yjs edit itself.
+      }
+    }
+  }
+
+  private async flushHostWrite(
+    actorId: string,
+    file: Pick<FileMeta, "fileId" | "path">,
+  ): Promise<void> {
+    const state = await this.readState();
+    if (!state || state.room.workspaceMode !== "local-fs") return;
+    if (!state.files.some((entry) => entry.fileId === file.fileId)) return;
+    await this.flushYjsUpdates(file.fileId);
+    const text = (await this.documentRequest(file.fileId, "GET", "/text")) as {
+      content: string;
+    };
+    await this.requestHost({
+      op: "write",
+      requesterId: actorId,
+      fileId: file.fileId,
+      path: file.path,
+      content: text.content,
+    });
+  }
+
+  private async clearPendingHostWrites(): Promise<void> {
+    for (const pending of this.pendingHostWrites.values())
+      clearTimeout(pending.timer);
+    this.pendingHostWrites.clear();
+    await this.ctx.storage.delete(PENDING_WRITES_KEY);
+  }
+
   private async handleYjsUpdate(
     webSocket: WebSocket,
     actor: ParticipantRecord,
@@ -917,7 +1204,7 @@ export class RoomDurableObject {
     const bytes = base64ToBytes(data.update);
     if (bytes.length === 0)
       throw new RoomError("INVALID_MESSAGE", "Empty update");
-    if (bytes.length > 300_000)
+    if (bytes.length > MAX_YJS_UPDATE_BYTES)
       throw new RoomError("PAYLOAD_TOO_LARGE", "Update too large");
     const roomState = await this.readState();
     // A local-fs document must be seeded from the host's disk before any
@@ -927,33 +1214,127 @@ export class RoomDurableObject {
     if (roomState?.room.workspaceMode === "local-fs") {
       await this.seedColdDocument(file, actor.id);
     }
-    await this.documentRequest(file.fileId, "POST", "/apply", {
-      update: data.update,
-    });
-    this.subscribeFile(actor.id, file.fileId);
-    if (roomState?.room.workspaceMode === "local-fs") {
-      const text = (await this.documentRequest(
-        file.fileId,
-        "GET",
-        "/text",
-      )) as {
-        content: string;
-      };
-      void this.requestHost({
-        op: "write",
-        requesterId: actor.id,
-        fileId: file.fileId,
-        path: file.path,
-        content: text.content,
-      }).catch(() => undefined);
-    }
-    this.markTyping(actor);
-    await this.broadcastFile(
-      "yjs_sync",
-      { fileId: file.fileId, update: data.update, kind: "diff" },
+    await this.queueYjsUpdate(
       file.fileId,
+      data.update,
+      actor.id,
       this.socketId(webSocket),
     );
+    this.subscribeFile(actor.id, file.fileId);
+    if (roomState?.room.workspaceMode === "local-fs") {
+      // Do not read and rewrite the whole host file on every keystroke; a
+      // trailing debounce collapses a typing burst into one disk write.
+      await this.scheduleHostWrite(actor.id, file);
+    }
+    this.markTyping(actor);
+  }
+
+  /** Queues an update and resolves after it is durable and broadcast. */
+  private queueYjsUpdate(
+    fileId: string,
+    update: string,
+    actorId: string,
+    socketId: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let queue = this.pendingYjsUpdates.get(fileId);
+      if (!queue) {
+        queue = { items: [], timer: null, draining: null };
+        this.pendingYjsUpdates.set(fileId, queue);
+      }
+      queue.items.push({ update, actorId, socketId, resolve, reject });
+      if (queue.timer) {
+        if (queue.items.length < YJS_BATCH_MAX) return;
+        clearTimeout(queue.timer);
+        queue.timer = null;
+      }
+      if (queue.draining) return;
+      if (queue.items.length >= YJS_BATCH_MAX) {
+        void this.drainYjsUpdates(fileId);
+        return;
+      }
+      queue.timer = setTimeout(() => {
+        queue!.timer = null;
+        void this.drainYjsUpdates(fileId);
+      }, YJS_BATCH_DELAY_MS);
+    });
+  }
+
+  private drainYjsUpdates(fileId: string): Promise<void> {
+    const queue = this.pendingYjsUpdates.get(fileId);
+    if (!queue) return Promise.resolve();
+    if (queue.draining) return queue.draining;
+    queue.draining = this.applyYjsBatches(fileId, queue).finally(() => {
+      queue.draining = null;
+      if (queue.items.length > 0 && !queue.timer) {
+        queue.timer = setTimeout(() => {
+          queue.timer = null;
+          void this.drainYjsUpdates(fileId);
+        }, YJS_BATCH_DELAY_MS);
+      }
+    });
+    return queue.draining;
+  }
+
+  private async applyYjsBatches(
+    fileId: string,
+    queue: {
+      items: PendingYjsUpdate[];
+      timer: ReturnType<typeof setTimeout> | null;
+      draining: Promise<void> | null;
+    },
+  ): Promise<void> {
+    while (queue.items.length > 0) {
+      const batch: PendingYjsUpdate[] = [];
+      let chars = 0;
+      while (queue.items.length > 0 && batch.length < YJS_BATCH_MAX) {
+        const next = queue.items[0];
+        // A single update is already below the wire limit. Stop a batch
+        // before two individually-valid large updates exceed it together.
+        if (
+          batch.length > 0 &&
+          chars + next.update.length > MAX_YJS_PAYLOAD_CHARS
+        )
+          break;
+        queue.items.shift();
+        batch.push(next);
+        chars += next.update.length;
+      }
+      try {
+        await this.documentRequest(fileId, "POST", "/apply-batch", {
+          updates: batch.map((item) => item.update),
+        });
+      } catch (error) {
+        for (const item of batch) item.reject(error);
+        continue;
+      }
+      for (const item of batch) {
+        this.subscribeFile(item.actorId, fileId);
+        try {
+          await this.broadcastFile(
+            "yjs_sync",
+            { fileId, update: item.update, kind: "diff" },
+            fileId,
+            item.socketId,
+          );
+        } catch (error) {
+          item.reject(error);
+          continue;
+        }
+        item.resolve();
+      }
+    }
+  }
+
+  /** Applied before any read/delete that must observe queued edits. */
+  private async flushYjsUpdates(fileId: string): Promise<void> {
+    const queue = this.pendingYjsUpdates.get(fileId);
+    if (!queue) return;
+    if (queue.timer) {
+      clearTimeout(queue.timer);
+      queue.timer = null;
+    }
+    await this.drainYjsUpdates(fileId);
   }
 
   /**
@@ -1009,18 +1390,34 @@ export class RoomDurableObject {
     }
     this.subscribeFile(actor.id, file.fileId);
     await this.replayFilePresence(webSocket, file.fileId);
+    await this.flushYjsUpdates(file.fileId);
     const result = (await this.documentRequest(
       file.fileId,
       "GET",
       "/diff",
       undefined,
       data.stateVector,
-    )) as { update: string; kind: "snapshot" | "diff" };
+    )) as {
+      update: string;
+      kind: "snapshot" | "diff";
+      stateVector?: string;
+    };
+    this.assertSyncPayload(result.update);
     this.send(webSocket, "yjs_sync", {
       fileId: file.fileId,
       update: result.update,
       kind: data.stateVector ? "diff" : result.kind,
+      stateVector: result.stateVector,
     });
+  }
+
+  private assertSyncPayload(update: string): void {
+    if (update.length > MAX_YJS_PAYLOAD_CHARS) {
+      throw new RoomError(
+        "PAYLOAD_TOO_LARGE",
+        "This file is too large to sync; reduce its size before opening it",
+      );
+    }
   }
 
   private async handleFileOp(
@@ -1035,35 +1432,23 @@ export class RoomDurableObject {
       this.subscribeFile(actor.id, file.fileId);
       await this.replayFilePresence(webSocket, file.fileId);
       if (state.room.workspaceMode === "local-fs") {
-        const response = await this.requestHost({
-          op: "read",
-          requesterId: actor.id,
-          fileId: file.fileId,
-          path: file.path,
-        });
-        if (!response.ok || typeof response.content !== "string") {
-          throw new RoomError(
-            "FS_TIMEOUT",
-            response.error ?? "Could not read the file from the host",
-          );
-        }
-        await this.documentRequest(file.fileId, "POST", "/seed", {
-          content: response.content,
-        });
-        await this.updateFile(file.fileId, {
-          size: new TextEncoder().encode(response.content).length,
-          mtime: response.mtime ?? Date.now(),
-        });
+        // Seed only cold documents: the document DO records whether it was
+        // seeded, so an intentionally emptied file is never repopulated from
+        // the host's disk when it is reopened.
+        await this.seedColdDocument(file, actor.id);
       }
+      await this.flushYjsUpdates(file.fileId);
       const snapshot = (await this.documentRequest(
         file.fileId,
         "GET",
         "/snapshot",
-      )) as { update: string };
+      )) as { update: string; stateVector?: string };
+      this.assertSyncPayload(snapshot.update);
       this.send(webSocket, "yjs_sync", {
         fileId: file.fileId,
         update: snapshot.update,
         kind: "snapshot",
+        stateVector: snapshot.stateVector,
       });
       return;
     }
@@ -1213,12 +1598,39 @@ export class RoomDurableObject {
       await Promise.allSettled(
         deletedFiles
           .filter((entry) => entry.kind === "file")
-          .map((entry) =>
-            this.documentRequest(entry.fileId, "DELETE", "/delete"),
-          ),
+          .map(async (entry) => {
+            await this.flushYjsUpdates(entry.fileId);
+            return this.documentRequest(entry.fileId, "DELETE", "/delete");
+          }),
       );
       await this.broadcast("file_changed", { op: "delete", path: file.path });
     }
+  }
+
+  /** Clears every host-backed file and returns the room to virtual mode. */
+  private async resetWorkspaceToVirtual(): Promise<void> {
+    await this.clearPendingHostWrites();
+    this.clearAllFileSubscriptions();
+    this.clearAllPresence();
+    const previous = await this.listFiles();
+    await this.updateState((current) => {
+      current.files = [];
+      current.room.workspaceMode = "virtual";
+      current.room.rootName = null;
+    });
+    await Promise.allSettled(
+      previous
+        .filter((entry) => entry.kind === "file")
+        .map(async (entry) => {
+          await this.flushYjsUpdates(entry.fileId);
+          return this.documentRequest(entry.fileId, "DELETE", "/delete");
+        }),
+    );
+    await this.broadcast("workspace_reset", {
+      files: [],
+      rootName: null,
+      mode: "virtual",
+    });
   }
 
   private async handleBridgeAttach(
@@ -1234,26 +1646,7 @@ export class RoomDurableObject {
       );
     }
     if (!data.connected) {
-      this.clearAllFileSubscriptions();
-      this.clearAllPresence();
-      const previous = await this.listFiles();
-      await this.updateState((current) => {
-        current.files = [];
-        current.room.workspaceMode = "virtual";
-        current.room.rootName = null;
-      });
-      await Promise.allSettled(
-        previous
-          .filter((entry) => entry.kind === "file")
-          .map((entry) =>
-            this.documentRequest(entry.fileId, "DELETE", "/delete"),
-          ),
-      );
-      await this.broadcast("workspace_reset", {
-        files: [],
-        rootName: null,
-        mode: "virtual",
-      });
+      await this.resetWorkspaceToVirtual();
       return;
     }
     // File ids and document contents are workspace-scoped. Invalidate every
@@ -1281,9 +1674,10 @@ export class RoomDurableObject {
     await Promise.allSettled(
       previous
         .filter((entry) => entry.kind === "file")
-        .map((entry) =>
-          this.documentRequest(entry.fileId, "DELETE", "/delete"),
-        ),
+        .map(async (entry) => {
+          await this.flushYjsUpdates(entry.fileId);
+          return this.documentRequest(entry.fileId, "DELETE", "/delete");
+        }),
     );
     await this.broadcast("workspace_reset", {
       files,
@@ -1440,17 +1834,35 @@ export class RoomDurableObject {
       }
       case "admit_all": {
         requireCapability("admit");
-        for (const id of [...state.waiting]) {
+        const queue = [...state.waiting];
+        let admitted = 0;
+        for (const id of queue) {
           // The Node gateway stops admitting once the room is full instead of
           // failing the whole action; match that behaviour so one full seat
-          // does not error out the remaining queue.
+          // does not error out the remaining queue. Tell the host why the
+          // queue still has entries afterwards.
           try {
             await this.admitParticipant(id, "VIEWER");
+            admitted += 1;
           } catch (error) {
-            if (error instanceof RoomError && error.code === "PARTICIPANT_LIMIT")
+            if (
+              error instanceof RoomError &&
+              error.code === "PARTICIPANT_LIMIT"
+            ) {
               break;
+            }
             throw error;
           }
+        }
+        const remaining = queue.length - admitted;
+        if (remaining > 0) {
+          // Admissions already happened, so report the partial result instead
+          // of throwing and making the host think nothing was admitted.
+          this.sendToParticipant(actor.id, "host_action", {
+            action: "admit_all",
+            actorId: actor.id,
+            payload: { admitted, remaining },
+          });
         }
         break;
       }
@@ -1500,12 +1912,10 @@ export class RoomDurableObject {
           participant.cam = false;
           participant.screen = false;
           participant.handRaised = false;
-          for (const [hash, credential] of Object.entries(
-            current.reconnectCredentials,
-          )) {
-            if (credential.participantId === victim.id)
-              delete current.reconnectCredentials[hash];
-          }
+          // Keep the credential so a retry with the old token reaches the
+          // REMOVED check and gets the same FORBIDDEN response as the Node
+          // gateway. Deleting it here returned UNAUTHENTICATED instead and
+          // grew no useful security boundary: the state check still rejects.
         });
         this.sendToParticipant(victim.id, "kicked", {
           reason: "Removed by host",
@@ -1689,25 +2099,39 @@ export class RoomDurableObject {
         for (const webSocket of this.ctx.getWebSockets()) {
           webSocket.close(WS_CLOSE.ROOM_ENDED, "Session ended");
         }
-        // The Node gateway purges everything on end; without this the room
-        // state and every document snapshot would sit in DO storage forever,
-        // keeping room contents after the session and blocking the key from
-        // ever being reused.
+        // Drop document snapshots immediately, then reduce the stored room to
+        // a small tombstone. The tombstone keeps the key lookup at 410 for
+        // ENDED_PURGE_MS instead of turning it into an immediate 404.
         const endedFiles = (await this.listFiles()).filter(
           (entry) => entry.kind === "file",
         );
         await Promise.allSettled(
-          endedFiles.map((entry) =>
-            this.documentRequest(entry.fileId, "DELETE", "/delete"),
-          ),
+          endedFiles.map(async (entry) => {
+            await this.flushYjsUpdates(entry.fileId);
+            return this.documentRequest(entry.fileId, "DELETE", "/delete");
+          }),
         );
         for (const { resolve, timer } of this.pendingResponses.values()) {
           clearTimeout(timer);
           resolve({ ok: false, error: "The session has ended" });
         }
         this.pendingResponses.clear();
-        await this.ctx.storage.deleteAlarm();
-        await this.ctx.storage.deleteAll();
+        await this.clearPendingHostWrites();
+        await this.updateState((current) => {
+          current.files = [];
+          current.chat = [];
+          current.waiting = [];
+          current.participants = {};
+          current.reconnectCredentials = {};
+          current.pendingFs = {};
+          current.hostCredential = null;
+          current.room.workspaceMode = "virtual";
+          current.room.rootName = null;
+        });
+        await this.ctx.storage.delete(HOST_DETACH_KEY);
+        // Preserve the ended record briefly (see alarm) so /api/rooms/:key
+        // reports 410 rather than 404 while the host tab is closing.
+        await this.scheduleAlarmAt(Date.now() + ENDED_PURGE_MS);
         break;
       }
       case "toggle_admit_mode": {
@@ -1856,35 +2280,74 @@ export class RoomDurableObject {
         total: 0,
         saved: 0,
         failed: 0,
+        skipped: 0,
         failures: [],
       });
       return;
     }
-    let saved = 0;
+    // Only flush documents that actually hold room state. A never-opened
+    // local-fs document has no Y.Doc and /text returns an empty string, so
+    // writing every file would truncate everything the host did not open in
+    // this session. Node's flushWorkspaceToDisk applies the same loaded-only
+    // rule.
+    const loaded: Array<{ file: (typeof files)[number]; content: string }> = [];
     const failures: Array<{ path: string; error: string }> = [];
-    for (const file of files.filter((entry) => entry.kind === "file")) {
+    let skipped = 0;
+    for (const file of files) {
       try {
+        await this.flushYjsUpdates(file.fileId);
         const text = (await this.documentRequest(
           file.fileId,
           "GET",
           "/text",
-        )) as { content: string };
+        )) as { content: string; seeded?: boolean };
+        if (text.seeded === false) {
+          skipped += 1;
+          continue;
+        }
+        loaded.push({ file, content: text.content });
+      } catch (error) {
+        // A broken document DO must not abort the whole save; report that file
+        // and continue with the rest.
+        failures.push({
+          path: file.path,
+          error: error instanceof Error ? error.message : "Read failed",
+        });
+      }
+    }
+    if (loaded.length === 0) {
+      this.sendToParticipant(actor.id, "workspace_save", {
+        operationId,
+        phase: failures.length > 0 ? "failed" : "empty",
+        mode: state.room.workspaceMode,
+        total: failures.length,
+        saved: 0,
+        failed: failures.length,
+        skipped,
+        failures,
+      });
+      return;
+    }
+    const total = loaded.length + failures.length;
+    let saved = 0;
+    for (const entry of loaded) {
+      try {
         const response = await this.requestHost({
           op: "write",
           requesterId: actor.id,
-          fileId: file.fileId,
-          path: file.path,
-          content: text.content,
+          fileId: entry.file.fileId,
+          path: entry.file.path,
+          content: entry.content,
         });
         if (!response.ok)
           failures.push({
-            path: file.path,
+            path: entry.file.path,
             error: response.error ?? "Write failed",
           });
         else saved += 1;
       } catch (error) {
         failures.push({
-          path: file.path,
+          path: entry.file.path,
           error: error instanceof Error ? error.message : "Write failed",
         });
       }
@@ -1893,9 +2356,10 @@ export class RoomDurableObject {
       operationId,
       phase: failures.length === 0 ? "success" : "partial",
       mode: state.room.workspaceMode,
-      total: files.length,
+      total,
       saved,
       failed: failures.length,
+      skipped,
       failures,
     });
   }
