@@ -205,6 +205,37 @@ export function flushWritebacks(roomId: string): void {
   }
 }
 
+/**
+ * Flushes only the debounced writes that are still pending or in flight.
+ * Used when a host reloads and reattaches the same folder before its 750ms
+ * debounce fired; replacing the workspace without this loses those edits.
+ */
+export async function flushPendingWritebacks(
+  roomId: string,
+): Promise<WorkspaceWriteFailure[]> {
+  const fileIds = new Set<string>();
+  const prefix = `${roomId}:`;
+  for (const [key, timer] of timers) {
+    if (!key.startsWith(prefix)) continue;
+    clearTimeout(timer);
+    timers.delete(key);
+    fileIds.add(key.slice(prefix.length));
+  }
+  for (const key of fileWriteQueues.keys()) {
+    if (key.startsWith(prefix)) fileIds.add(key.slice(prefix.length));
+  }
+  if (fileIds.size === 0) return [];
+  const results = await Promise.all(
+    [...fileIds].map((fileId) => writeNow(roomId, fileId)),
+  );
+  return results
+    .filter((result) => !result.ok)
+    .map((result) => ({
+      path: result.path,
+      error: result.error ?? "Unknown error",
+    }));
+}
+
 export function cancelWritebacks(roomId: string): void {
   for (const [key, timer] of timers) {
     if (!key.startsWith(`${roomId}:`)) continue;

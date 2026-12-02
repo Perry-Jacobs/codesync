@@ -37,7 +37,7 @@ import {
   type FsResponse,
 } from "../../fs/pending";
 import { clearRoomDocs, deleteDoc } from "../../yjs/store";
-import { cancelWritebacks } from "../../fs/writeback";
+import { cancelWritebacks, flushPendingWritebacks } from "../../fs/writeback";
 import { forgetFile, clearRoomPresence } from "../presence-store";
 import {
   moveWorkspacePath,
@@ -254,7 +254,11 @@ export async function detachLocalWorkspace(room: RoomRecord): Promise<void> {
   await clearRoomDocs(room.id);
   await clearRoomPresence(room.id);
   await replaceFiles(room.id, []);
-  await updateRoom(room.id, { workspaceMode: "virtual", rootName: null });
+  await updateRoom(room.id, {
+    workspaceMode: "virtual",
+    rootName: null,
+    workspaceId: null,
+  });
   emit(
     room.id,
     "workspace_reset",
@@ -280,7 +284,11 @@ export async function handleBridgeAttach(
     clearRoomFileSubscriptions(room.id);
     const previous = await listFiles(room.id);
     const nextMode: WorkspaceMode = "virtual";
-    await updateRoom(room.id, { workspaceMode: nextMode, rootName: null });
+    await updateRoom(room.id, {
+      workspaceMode: nextMode,
+      rootName: null,
+      workspaceId: null,
+    });
     cancelWritebacks(room.id);
     await clearRoomDocs(room.id);
     await replaceFiles(room.id, []);
@@ -302,6 +310,24 @@ export async function handleBridgeAttach(
   }
 
   const snapshot = data.snapshot.slice(0, MAX_FILES);
+  const rootName = data.rootName.slice(0, 120) || "Local folder";
+  const workspaceId = data.workspaceId ?? null;
+  const sameWorkspace =
+    room.workspaceMode === "local-fs" &&
+    (room.workspaceId && workspaceId
+      ? room.workspaceId === workspaceId
+      : room.rootName === rootName);
+  if (sameWorkspace) {
+    const failures = await flushPendingWritebacks(room.id);
+    if (failures.length > 0) {
+      throw new WsError(
+        "FS_TIMEOUT",
+        "Could not save pending edits before reconnecting the folder",
+      );
+    }
+  } else {
+    cancelWritebacks(room.id);
+  }
   // A folder attach starts a new workspace generation. Fresh file ids keep
   // stale clients from merging their previous Yjs history into the documents
   // that are about to be seeded from disk (which would duplicate file text).
@@ -321,11 +347,11 @@ export async function handleBridgeAttach(
   clearRoomFileSubscriptions(room.id);
   clearRoomPresence(room.id);
   await clearRoomDocs(room.id);
-  cancelWritebacks(room.id);
   await replaceFiles(room.id, nextFiles);
   await updateRoom(room.id, {
     workspaceMode: "local-fs",
-    rootName: data.rootName.slice(0, 120) || "Local folder",
+    rootName,
+    workspaceId,
   });
 
   emit(

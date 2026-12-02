@@ -94,9 +94,13 @@ async function resolveFile(
   const file = fileId
     ? await getFileById(roomId, fileId)
     : await getFileByPath(roomId, path);
-  if (!file || file.kind !== "file")
-    throw new WsError("CONFLICT", "File not found in this workspace");
-  return file;
+  if (file && file.kind === "file") return file;
+  // A host reload replaces every file id. If an open request for the previous
+  // id arrives after the replacement, resolve the same path to the new entry
+  // instead of surfacing a stale-workspace error.
+  const byPath = path ? await getFileByPath(roomId, path) : null;
+  if (byPath && byPath.kind === "file") return byPath;
+  throw new WsError("CONFLICT", "File not found in this workspace");
 }
 
 async function seedFromDisk(
@@ -332,8 +336,9 @@ export async function handleFileSyncRequest(
   // Read-only participants can request the current document for a file they
   // opened. They never reach the write path below.
   const file = await getFileById(room.id, data.fileId);
-  if (!file || file.kind !== "file")
-    throw new WsError("CONFLICT", "File not found");
+  // A workspace replacement gives files fresh ids; ignore a sync request that
+  // raced the reset instead of showing the user a stale-file error.
+  if (!file || file.kind !== "file") return;
   const createdSubscription = subscribeFile(ctx, file.fileId);
 
   try {
@@ -374,8 +379,9 @@ export async function handleYjsUpdate(
     throw new WsError("FORBIDDEN", "The host hasn't granted edit access");
   }
   const file = await getFileById(room.id, data.fileId);
-  if (!file || file.kind !== "file")
-    throw new WsError("CONFLICT", "File not found");
+  // An update already in flight when the host replaced the workspace is
+  // stale; the client is about to receive the new file ids.
+  if (!file || file.kind !== "file") return;
   const createdSubscription = subscribeFile(ctx, file.fileId);
 
   try {
@@ -475,9 +481,8 @@ export async function handleCursorMove(
   // a cursor, selection or viewport that editors would then see.
   if (!hasCapability(participant, "edit_code")) return;
   const file = await getFileById(room.id, data.fileId);
-  if (!file || file.kind !== "file") {
-    throw new WsError("CONFLICT", "File not found in this workspace");
-  }
+  // Stale presence from the previous workspace generation is harmless.
+  if (!file || file.kind !== "file") return;
   subscribeFile(ctx, data.fileId);
   recordPresence(room.id, participant.id, data.fileId, {
     kind: "cursor",
@@ -516,9 +521,8 @@ export async function handleSelectionChange(
   const { room, participant } = await requireRoom(ctx);
   if (!hasCapability(participant, "edit_code")) return;
   const file = await getFileById(room.id, data.fileId);
-  if (!file || file.kind !== "file") {
-    throw new WsError("CONFLICT", "File not found in this workspace");
-  }
+  // Stale presence from the previous workspace generation is harmless.
+  if (!file || file.kind !== "file") return;
   subscribeFile(ctx, data.fileId);
   recordPresence(room.id, participant.id, data.fileId, {
     kind: "selection",
@@ -539,9 +543,8 @@ export async function handleViewportChange(
   const { room, participant } = await requireRoom(ctx);
   if (!hasCapability(participant, "edit_code")) return;
   const file = await getFileById(room.id, data.fileId);
-  if (!file || file.kind !== "file") {
-    throw new WsError("CONFLICT", "File not found in this workspace");
-  }
+  // Stale presence from the previous workspace generation is harmless.
+  if (!file || file.kind !== "file") return;
   subscribeFile(ctx, file.fileId);
   recordPresence(room.id, participant.id, file.fileId, {
     kind: "viewport",

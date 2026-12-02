@@ -104,6 +104,7 @@ export async function createRoom(
     maxParticipants: env.MAX_PARTICIPANTS,
     workspaceMode: "virtual",
     rootName: null,
+    workspaceId: null,
     createdAt: now,
     lastActivityAt: now,
   };

@@ -17,6 +17,8 @@ export interface RoomRecord {
   maxParticipants: number;
   workspaceMode: WorkspaceMode;
   rootName: string | null;
+  /** Client-persisted identity of the attached folder, when known. */
+  workspaceId?: string | null;
   createdAt: number;
   lastActivityAt: number;
 }

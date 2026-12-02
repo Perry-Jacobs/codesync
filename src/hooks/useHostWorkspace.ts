@@ -29,6 +29,14 @@ export interface HostWorkspaceApi {
 }
 
 const storageKey = (roomKey: string): string => `codesync:dir:${roomKey}`;
+const idStorageKey = (roomKey: string): string => `codesync:dir-id:${roomKey}`;
+
+function newWorkspaceId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `ws_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+}
 
 /**
  * Host-only filesystem bridge. The host's chosen folder is the source of
@@ -57,7 +65,11 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
   scopeRef.current = scope;
 
   const attach = useCallback(
-    async (handle: DirHandleLike, prompt: boolean): Promise<boolean> => {
+    async (
+      handle: DirHandleLike,
+      prompt: boolean,
+      workspaceId: string = newWorkspaceId(),
+    ): Promise<boolean> => {
       const attachScope = scopeRef.current;
       const granted = await ensurePermission(handle, "readwrite", prompt);
       if (attachScope !== scopeRef.current) return false;
@@ -73,11 +85,16 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
       setRootName(handle.name);
       setSavedName(handle.name);
       setHostFolderConnected(true);
+      // Persist the id before announcing the attach. A reload must reuse the
+      // same identity or the gateway cannot tell that pending guest edits
+      // belong to this folder and would discard them.
       await set(storageKey(roomKey), handle);
+      await set(idStorageKey(roomKey), workspaceId);
       if (attachScope !== scopeRef.current) return false;
       send("fs_bridge_attach", {
         connected: true,
         rootName: handle.name,
+        workspaceId,
         snapshot,
       });
       return true;
@@ -121,7 +138,9 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
         return;
       }
       savedRef.current = handle;
-      const ok = await attach(handle, true);
+      const workspaceId = (await get(idStorageKey(roomKey))) as
+        string | undefined;
+      const ok = await attach(handle, true, workspaceId ?? newWorkspaceId());
       if (ok) toast.success(`Reconnected “${handle.name}”`);
     } catch (error) {
       toast.error(
@@ -142,6 +161,7 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
     setSavedName(null);
     setHostFolderConnected(false);
     await del(storageKey(roomKey));
+    await del(idStorageKey(roomKey));
     send("fs_bridge_attach", { connected: false, rootName: "", snapshot: [] });
     toast.message(
       "Local folder disconnected — the workspace stays in the room",
@@ -164,7 +184,9 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
           setSavedName(stored.name);
           return;
         }
-        await attach(stored, false);
+        const workspaceId = (await get(idStorageKey(roomKey))) as
+          string | undefined;
+        await attach(stored, false, workspaceId ?? newWorkspaceId());
       } catch {
         // A stale IndexedDB handle should never break the room.
       }
@@ -184,23 +206,12 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
     setHostFolderConnected(false);
   }, [roomKey, sessionEpoch, setHostFolderConnected]);
 
-  // Tell the gateway when this hook unmounts with a folder still bound.
-  // Otherwise the room stays in local-fs mode and every guest fs_request waits
-  // for a host that is no longer there.
-  useEffect(() => {
-    return () => {
-      if (!rootRef.current || rootScopeRef.current !== scopeRef.current) return;
-      try {
-        send("fs_bridge_attach", {
-          connected: false,
-          rootName: "",
-          snapshot: [],
-        });
-      } catch {
-        // The socket may already be closing; the server sees the disconnect.
-      }
-    };
-  }, [send]);
+  // Do not announce a detach when this hook unmounts. A page reload unmounts
+  // it before the gateway's debounced host-disk write has fired; sending
+  // `connected: false` here made the gateway reset the workspace immediately
+  // and discard the guest's last edits. The socket close already schedules a
+  // 30s host-detach grace, so a reload can reattach and flush the pending
+  // write, while a host that truly goes away still releases the workspace.
 
   // Answer disk requests from the gateway.
   useEffect(() => {

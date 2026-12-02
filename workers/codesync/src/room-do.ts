@@ -54,6 +54,8 @@ interface RoomRecord {
   maxParticipants: number;
   workspaceMode: "virtual" | "local-fs";
   rootName: string | null;
+  /** Client-persisted identity of the attached folder, when known. */
+  workspaceId?: string | null;
   createdAt: number;
   lastActivityAt: number;
 }
@@ -551,6 +553,7 @@ export class RoomDurableObject {
       maxParticipants,
       workspaceMode: "virtual",
       rootName: null,
+      workspaceId: null,
       createdAt: now,
       lastActivityAt: now,
     };
@@ -1059,8 +1062,8 @@ export class RoomDurableObject {
     if (!hasCapability(actor, "edit_code")) return;
     const fileId = message.data.fileId;
     const file = await this.findFile(fileId);
-    if (!file || file.kind !== "file")
-      throw new RoomError("CONFLICT", "File not found in this workspace");
+    // Presence for a file from the previous workspace generation is stale.
+    if (!file || file.kind !== "file") return;
     this.subscribeFile(actor.id, fileId);
     const update =
       message.type === "cursor_move"
@@ -1190,6 +1193,47 @@ export class RoomDurableObject {
     await this.ctx.storage.delete(PENDING_WRITES_KEY);
   }
 
+  /**
+   * A reload reattaches the same folder before the debounced host write fires.
+   * Flush those edits while the host is available, otherwise replacing the
+   * workspace below deletes the documents and the edits never reach disk.
+   */
+  private async flushPendingHostWritesBeforeAttach(): Promise<void> {
+    const persisted =
+      (await this.ctx.storage.get<PendingHostWrite[]>(PENDING_WRITES_KEY)) ??
+      [];
+    const pending = new Map<string, PendingHostWrite>();
+    for (const item of persisted) pending.set(item.fileId, item);
+    for (const [fileId, entry] of this.pendingHostWrites) {
+      clearTimeout(entry.timer);
+      this.pendingHostWrites.delete(fileId);
+      pending.set(fileId, {
+        actorId: entry.actorId,
+        fileId,
+        path: entry.file.path,
+      });
+    }
+    if (pending.size === 0) {
+      await this.ctx.storage.delete(PENDING_WRITES_KEY);
+      return;
+    }
+    const failed: PendingHostWrite[] = [];
+    for (const item of pending.values()) {
+      try {
+        await this.flushHostWrite(item.actorId, item);
+      } catch {
+        failed.push(item);
+      }
+    }
+    await this.persistPendingHostWrites(failed);
+    if (failed.length > 0) {
+      throw new RoomError(
+        "FS_TIMEOUT",
+        "Could not save pending edits before reconnecting the folder",
+      );
+    }
+  }
+
   private async handleYjsUpdate(
     webSocket: WebSocket,
     actor: ParticipantRecord,
@@ -1199,8 +1243,10 @@ export class RoomDurableObject {
       throw new RoomError("FORBIDDEN", "The host hasn't granted edit access");
     }
     const file = await this.findFile(data.fileId);
-    if (!file || file.kind !== "file")
-      throw new RoomError("CONFLICT", "File not found");
+    // A workspace replacement (host folder reload) gives every file a fresh
+    // id. An update already in flight for the previous id is stale, not an
+    // error the user should see; the client is about to receive the reset.
+    if (!file || file.kind !== "file") return;
     const bytes = base64ToBytes(data.update);
     if (bytes.length === 0)
       throw new RoomError("INVALID_MESSAGE", "Empty update");
@@ -1379,8 +1425,10 @@ export class RoomDurableObject {
     data: ClientPayloads["yjs_sync_request"],
   ): Promise<void> {
     // Read-only participants may open a file and follow live edits. Writes
-    // remain gated by handleYjsUpdate below.
-    const file = await this.resolveFile(data.fileId, "");
+    // remain gated by handleYjsUpdate below. A sync request for a file id from
+    // the previous workspace generation is stale; the reset replaces it.
+    const file = await this.findFile(data.fileId);
+    if (!file || file.kind !== "file") return;
     const state = await this.readState();
     // A sync request on a cold local-fs file must seed it from disk first,
     // otherwise the client receives an empty snapshot and a later edit from
@@ -1428,7 +1476,14 @@ export class RoomDurableObject {
     const state = await this.readState();
     if (!state) throw new RoomError("ROOM_NOT_FOUND", "Room no longer exists");
     if (data.op === "open") {
-      const file = await this.resolveFile(data.fileId, data.path);
+      // A reload can race the host-folder reattach: the client asks to open a
+      // file by its previous id while the path now carries a fresh id. Fall
+      // back to the path so the stale request does not surface an error.
+      const file =
+        (data.fileId ? await this.findFile(data.fileId) : undefined) ??
+        (await this.findFileByPath(data.path));
+      if (!file || file.kind !== "file")
+        throw new RoomError("CONFLICT", "File not found in this workspace");
       this.subscribeFile(actor.id, file.fileId);
       await this.replayFilePresence(webSocket, file.fileId);
       if (state.room.workspaceMode === "local-fs") {
@@ -1617,6 +1672,7 @@ export class RoomDurableObject {
       current.files = [];
       current.room.workspaceMode = "virtual";
       current.room.rootName = null;
+      current.room.workspaceId = null;
     });
     await Promise.allSettled(
       previous
@@ -1649,6 +1705,22 @@ export class RoomDurableObject {
       await this.resetWorkspaceToVirtual();
       return;
     }
+    const rootName = data.rootName.slice(0, 120) || "Local folder";
+    const workspaceId = data.workspaceId ?? null;
+    // A reload reattaches the same folder. Flush the previous workspace's
+    // pending disk writes before its documents are replaced; otherwise the
+    // guest's last edits are lost in the debounce window. A genuinely
+    // different folder must not receive those writes.
+    const sameWorkspace =
+      state.room.workspaceMode === "local-fs" &&
+      (state.room.workspaceId && workspaceId
+        ? state.room.workspaceId === workspaceId
+        : state.room.rootName === rootName);
+    if (sameWorkspace) {
+      await this.flushPendingHostWritesBeforeAttach();
+    } else {
+      await this.clearPendingHostWrites();
+    }
     // File ids and document contents are workspace-scoped. Invalidate every
     // subscription before replacing the workspace so stale viewers cannot
     // receive updates from the previous or newly attached folder.
@@ -1669,7 +1741,8 @@ export class RoomDurableObject {
     await this.updateState((current) => {
       current.files = files;
       current.room.workspaceMode = "local-fs";
-      current.room.rootName = data.rootName.slice(0, 120) || "Local folder";
+      current.room.rootName = rootName;
+      current.room.workspaceId = workspaceId;
     });
     await Promise.allSettled(
       previous
@@ -2127,6 +2200,7 @@ export class RoomDurableObject {
           current.hostCredential = null;
           current.room.workspaceMode = "virtual";
           current.room.rootName = null;
+          current.room.workspaceId = null;
         });
         await this.ctx.storage.delete(HOST_DETACH_KEY);
         // Preserve the ended record briefly (see alarm) so /api/rooms/:key
@@ -2500,16 +2574,6 @@ export class RoomDurableObject {
       ? await this.findFile(fileId)
       : await this.findFileByPath(path);
     if (!file)
-      throw new RoomError("CONFLICT", "File not found in this workspace");
-    return file;
-  }
-
-  private async resolveFile(
-    fileId: string | undefined,
-    path: string,
-  ): Promise<FileMeta> {
-    const file = await this.resolveEntry(fileId, path);
-    if (file.kind !== "file")
       throw new RoomError("CONFLICT", "File not found in this workspace");
     return file;
   }

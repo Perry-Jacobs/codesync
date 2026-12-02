@@ -140,6 +140,141 @@ test("failed alarm host writes stay pending and retry", async () => {
   assert.equal(await storage.get(PENDING_WRITES_KEY), undefined);
 });
 
+test("host reattach flushes pending writes before replacing the workspace", async () => {
+  const now = Date.now();
+  const { room, storage } = makeRoom();
+  const base = state({
+    room: {
+      hostParticipantId: "p_host",
+      workspaceMode: "local-fs",
+      rootName: "project",
+      workspaceId: "ws-1",
+    },
+    files: [
+      {
+        fileId: "f_old",
+        path: "a.md",
+        kind: "file",
+        size: 1,
+        mtime: now,
+        lang: "markdown",
+      },
+    ],
+  });
+  await storage.put(STATE_KEY, base);
+  await storage.put(PENDING_WRITES_KEY, [
+    { actorId: "p_host", fileId: "f_old", path: "a.md" },
+  ]);
+
+  const order: string[] = [];
+  (room as unknown as { flushHostWrite: unknown }).flushHostWrite =
+    async () => {
+      order.push("flush");
+    };
+  (room as unknown as { documentRequest: unknown }).documentRequest =
+    async () => {
+      order.push("delete-doc");
+      return {};
+    };
+  (room as unknown as { broadcast: unknown }).broadcast = async () => {
+    order.push("broadcast");
+  };
+
+  await (
+    room as unknown as {
+      handleBridgeAttach: (
+        actor: typeof base.participants.p_host,
+        data: {
+          connected: boolean;
+          rootName: string;
+          workspaceId: string;
+          snapshot: Array<{
+            path: string;
+            kind: "file" | "dir";
+            size: number;
+            mtime: number;
+          }>;
+        },
+      ) => Promise<void>;
+    }
+  ).handleBridgeAttach(base.participants.p_host, {
+    connected: true,
+    rootName: "project",
+    workspaceId: "ws-1",
+    snapshot: [{ path: "a.md", kind: "file", size: 1, mtime: now }],
+  });
+
+  assert.equal(order[0], "flush", "pending write is flushed before replace");
+  assert.equal(await storage.get(PENDING_WRITES_KEY), undefined);
+  const next = (await storage.get(STATE_KEY)) as {
+    room: { workspaceId?: string | null };
+  };
+  assert.equal(next.room.workspaceId, "ws-1");
+});
+
+test("host reattach to a different folder discards its pending writes", async () => {
+  const now = Date.now();
+  const { room, storage } = makeRoom();
+  const base = state({
+    room: {
+      hostParticipantId: "p_host",
+      workspaceMode: "local-fs",
+      rootName: "project",
+      workspaceId: "ws-1",
+    },
+    files: [
+      {
+        fileId: "f_old",
+        path: "a.md",
+        kind: "file",
+        size: 1,
+        mtime: now,
+        lang: "markdown",
+      },
+    ],
+  });
+  await storage.put(STATE_KEY, base);
+  await storage.put(PENDING_WRITES_KEY, [
+    { actorId: "p_host", fileId: "f_old", path: "a.md" },
+  ]);
+
+  let flushes = 0;
+  (room as unknown as { flushHostWrite: unknown }).flushHostWrite =
+    async () => {
+      flushes += 1;
+    };
+  (room as unknown as { documentRequest: unknown }).documentRequest =
+    async () => ({});
+  (room as unknown as { broadcast: unknown }).broadcast = async () => undefined;
+
+  await (
+    room as unknown as {
+      handleBridgeAttach: (
+        actor: typeof base.participants.p_host,
+        data: {
+          connected: boolean;
+          rootName: string;
+          workspaceId: string;
+          snapshot: Array<{
+            path: string;
+            kind: "file" | "dir";
+            size: number;
+            mtime: number;
+          }>;
+        },
+      ) => Promise<void>;
+    }
+  ).handleBridgeAttach(base.participants.p_host, {
+    connected: true,
+    rootName: "project",
+    workspaceId: "ws-2",
+    snapshot: [{ path: "a.md", kind: "file", size: 1, mtime: now }],
+  });
+
+  assert.equal(flushes, 0);
+  assert.equal(await storage.get(PENDING_WRITES_KEY), undefined);
+});
+
 test("ended room keeps a tombstone, then purges", async () => {
   const now = Date.now();
   const { room, storage } = makeRoom();

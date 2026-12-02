@@ -186,6 +186,12 @@ export interface ClientPayloads {
   fs_bridge_attach: {
     connected: boolean;
     rootName: string;
+    /**
+     * Stable identity for the attached folder. It lets the gateway tell a
+     * reload/reattach of the same workspace apart from switching to a
+     * different folder with the same display name.
+     */
+    workspaceId?: string;
     snapshot: Array<{
       path: string;
       kind: "file" | "dir";

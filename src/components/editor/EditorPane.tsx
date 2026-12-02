@@ -377,8 +377,11 @@ export function EditorPane() {
           // Monaco throws an uncatchable `Canceled: Canceled` rejection when a
           // tab switch disposes the previous model while its view state is
           // being restored. The app doesn't rely on per-tab scroll restoration,
-          // so skip the library's save/restore path entirely.
+          // so skip the library's save/restore path entirely. Keep the model
+          // across editor unmounts as well; disposing it here also races the
+          // editor's own teardown and produces the same rejection.
           saveViewState={false}
+          keepCurrentModel
           theme={theme === "dark" ? EDITOR_THEME.dark : EDITOR_THEME.light}
           beforeMount={handleBeforeMount}
           onMount={handleMount}

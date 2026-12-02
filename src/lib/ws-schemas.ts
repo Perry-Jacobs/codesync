@@ -212,6 +212,7 @@ const messageSchema = z.discriminatedUnion("type", [
     data: z.object({
       connected: z.boolean(),
       rootName: z.string().max(120),
+      workspaceId: z.string().min(1).max(80).optional(),
       snapshot: z
         .array(
           z.object({

@@ -31,6 +31,7 @@
     "ws:two-guest-smoke": "tsx scripts/ws-two-guest-smoke.ts",
     "ws:fs-multi-smoke": "tsx scripts/fs-multi-gateway-smoke.ts",
     "ws:session-smoke": "tsx scripts/session-smoke.ts",
+    "ws:host-reload-smoke": "tsx scripts/ws-host-reload-smoke.ts",
     "ui:audit": "node scripts/ui-audit.mjs",
     "join:audit": "node scripts/join-toast-audit.mjs"
   },
