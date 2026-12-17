@@ -1,13 +1,16 @@
 /**
- * Temporary probe (not committed): connects two WebSocket clients to the
- * DEPLOYED CodeSync Worker and verifies the WebRTC signaling relay —
- * offer, answer, ICE candidate, and media_state round trips.
+ * Live probe: connects two WebSocket clients to the DEPLOYED CodeSync
+ * frontend/API Workers and verifies the WebRTC signaling relay — offer,
+ * answer, ICE candidate, and media_state round trips.
  */
 import WebSocket from "ws";
 
-const BASE = "https://codesync.sallydon164.workers.dev";
+const BASE =
+  process.env.LIVE_APP_URL ?? "https://codesync.sallydon164.workers.dev";
 const ORIGIN = BASE;
-const WS_URL = "wss://codesync.sallydon164.workers.dev/ws";
+const WS_URL =
+  process.env.LIVE_WS_URL ??
+  "wss://codesync-api.sallydon164.workers.dev/ws";
 
 interface Step { name: string; ok: boolean; detail?: string }
 const results: Step[] = [];

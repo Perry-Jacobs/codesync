@@ -58,40 +58,42 @@
     "lucide-react": "^0.469.0",
     "monaco-editor": "^0.52.2",
     "nanoid": "^5.0.9",
-    "next": "15.5.29",
+    "next": "15.5.31",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "sonner": "^1.7.2",
     "tailwind-merge": "^2.6.0",
     "tailwindcss-animate": "^1.0.7",
     "tsx": "^4.19.2",
-    "ws": "^8.18.0",
-    "yjs": "^13.6.20",
+    "ws": "^8.23.3",
+    "yjs": "^13.6.33",
     "zod": "^4.6.7",
     "zustand": "^5.0.2"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.2.0",
-    "@opennextjs/cloudflare": "^1.20.17",
+    "@opennextjs/cloudflare": "^1.21.1",
     "@types/node": "^22.10.5",
     "@types/react": "^19.0.3",
     "@types/react-dom": "^19.0.2",
     "@types/ws": "^8.5.13",
-    "@typescript-eslint/eslint-plugin": "^8.72.2",
-    "@typescript-eslint/parser": "^8.72.2",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.17.0",
-    "eslint-config-next": "15.5.29",
-    "postcss": "8.5.32",
+    "eslint-config-next": "15.5.31",
+    "postcss": "8.5.35",
     "prettier": "^3.4.2",
     "tailwindcss": "3.4.17",
     "typescript": "^5.7.2",
-    "wrangler": "^4.161.0"
+    "wrangler": "^4.175.0"
   },
   "overrides": {
     "postcss": "$postcss",
+    "cross-spawn": "7.1.2",
+    "terser": "5.51.4",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.8"
+      "minimatch": "11.0.13"
     }
   }
 }
