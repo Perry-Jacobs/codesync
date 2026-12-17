@@ -42,7 +42,7 @@ Redis, Redis Pub/Sub, Redis Lua scripts, and the legacy Node gateway are not par
 
 ## Requirements
 
-- Node.js 20.11 or newer
+- Node.js 22.19 or newer
 - A Cloudflare account
 - A GitHub account for source hosting and optional automated deployment
 - A TURN service for reliable calls across restrictive networks (see [WebRTC](#webrtc-and-turn))
