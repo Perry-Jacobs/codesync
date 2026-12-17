@@ -56,6 +56,10 @@ export function EditorPane() {
   const activeFileId = useWorkspaceStore((state) => state.activeFileId);
   const self = useRoomStore((state) => state.self);
   const participants = useRoomStore((state) => state.participants);
+  const participantsById = useMemo(
+    () => new Map(participants.map((entry) => [entry.id, entry])),
+    [participants],
+  );
   const connection = useRoomStore((state) => state.connection);
   const roomStatus = useRoomStore((state) => state.status);
   const followingId = useUiStore((state) => state.followingId);
@@ -67,6 +71,9 @@ export function EditorPane() {
   );
   const tab = tabs.find((entry) => entry.fileId === activeFileId) ?? null;
   const canEdit = hasCapability(self, "edit_code");
+  const options = useMemo(() => editorOptions(canEdit), [canEdit]);
+  const filePath = file?.path ?? null;
+  const fileLang = file?.lang ?? null;
   const { doc, text, synced } = useYjsFile(activeFileId, canEdit);
 
   const [mounted, setMounted] = useState(false);
@@ -120,15 +127,17 @@ export function EditorPane() {
     };
   }, [mounted]);
 
-  // Rebind Monaco to the active document (tab switch, doc identity change).
+  // Rebind Monaco to the active document (tab switch, doc identity change,
+  // rename/model swap). Metadata-only changes (size/mtime) must not tear down
+  // the binding, so depend on the fields the effect actually uses.
   useEffect(() => {
     const editor = editorRef.current;
     const monaco = monacoRef.current;
-    if (!mounted || !editor || !monaco || !doc || !text) return;
+    if (!mounted || !editor || !monaco || !doc || !text || !filePath) return;
     const model = editor.getModel();
-    if (model && file) monaco.editor.setModelLanguage(model, file.lang);
+    if (model) monaco.editor.setModelLanguage(model, fileLang ?? "plaintext");
     return bindModelToYText(monaco, editor, doc, text);
-  }, [mounted, doc, text, file]);
+  }, [mounted, doc, text, fileLang, filePath]);
 
   // A new file starts with a clean cursor layer.
   useEffect(() => {
@@ -259,9 +268,7 @@ export function EditorPane() {
         return true;
       }
       if (event.fileId !== activeFileId) return true;
-      const participant = participants.find(
-        (entry) => entry.id === event.participantId,
-      );
+      const participant = participantsById.get(event.participantId);
       // Keep the event: the participant list may still be in flight.
       if (!participant) return false;
       if (!hasCapability(participant, "edit_code")) return true;
@@ -314,12 +321,12 @@ export function EditorPane() {
         );
       }
     });
-  }, [mounted, activeFileId, participants]);
+  }, [mounted, activeFileId, participantsById]);
 
   // Clicking a collaborator's avatar follows their viewport.
   useEffect(() => {
     if (!followingId) return;
-    const participant = participants.find((entry) => entry.id === followingId);
+    const participant = participantsById.get(followingId);
     if (!participant || !hasCapability(participant, "edit_code")) {
       setFollowing(null);
       return;
@@ -327,7 +334,7 @@ export function EditorPane() {
     const cursor = remoteStateRef.current.get(followingId);
     if (cursor)
       editorRef.current?.revealLineInCenterIfOutsideViewport(cursor.line + 1);
-  }, [followingId, participants, setFollowing]);
+  }, [followingId, participantsById, setFollowing]);
 
   const requestEdit = (): void => {
     send("request_edit", { note: "Can I help edit?" });
@@ -385,7 +392,7 @@ export function EditorPane() {
           theme={theme === "dark" ? EDITOR_THEME.dark : EDITOR_THEME.light}
           beforeMount={handleBeforeMount}
           onMount={handleMount}
-          options={editorOptions(canEdit)}
+          options={options}
         />
         {followingId ? (
           <button
@@ -394,8 +401,7 @@ export function EditorPane() {
             className="absolute right-4 top-3 z-10 rounded-full border border-border bg-card/95 px-3 py-1 text-[11px] font-medium text-foreground shadow-lg backdrop-blur"
           >
             Following{" "}
-            {participants.find((entry) => entry.id === followingId)?.name ??
-              "collaborator"}
+            {participantsById.get(followingId)?.name ?? "collaborator"}
             <span className="ml-2 text-muted-foreground">Esc to stop</span>
           </button>
         ) : null}

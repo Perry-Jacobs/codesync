@@ -314,6 +314,44 @@ test("expired host detach resets a local-fs workspace", async () => {
   assert.equal(await storage.get(HOST_DETACH_KEY), undefined);
 });
 
+test("message accounting preserves the auth deadline", async () => {
+  let closed = 0;
+  const deadline = Date.now() + 60_000;
+  let stored: Record<string, unknown> | null = {
+    socketId: "s_1",
+    authDeadline: deadline,
+    files: [],
+    messageCount: 0,
+    rateStartedAt: 0,
+    chatCount: 0,
+    chatWindowStart: 0,
+  };
+  const socket = {
+    deserializeAttachment: () => stored,
+    serializeAttachment: (value: Record<string, unknown>) => {
+      stored = value;
+    },
+    send: () => undefined,
+    close: () => {
+      closed += 1;
+    },
+  };
+  const { room } = makeRoom([socket]);
+  await room.webSocketMessage(
+    socket as unknown as WebSocket,
+    JSON.stringify({
+      v: 1,
+      id: "m_1",
+      type: "ping",
+      ts: Date.now(),
+      data: { t: Date.now() },
+    }),
+  );
+  assert.equal(stored?.authDeadline, deadline);
+  await room.alarm();
+  assert.equal(closed, 0, "an unexpired auth deadline must not close early");
+});
+
 test("alarm closes sockets past their auth deadline", async () => {
   let closed = 0;
   const socket = {

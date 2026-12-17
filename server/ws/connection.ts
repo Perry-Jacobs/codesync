@@ -21,6 +21,8 @@ export interface SocketContext {
   participant: ParticipantRecord | null;
   joined: boolean;
   alive: boolean;
+  /** True once a close has been initiated; no further broadcasts are useful. */
+  closing: boolean;
   violations: number;
   authTimer: ReturnType<typeof setTimeout> | null;
   send<K extends ServerType>(type: K, data: ServerPayloads[K]): void;
@@ -48,6 +50,7 @@ export function createSocketContext(
     participant: null,
     joined: false,
     alive: true,
+    closing: false,
     violations: 0,
     authTimer: null,
     send(type, data) {
@@ -69,6 +72,7 @@ export function createSocketContext(
       ws.send(JSON.stringify(message));
     },
     close(code, reason) {
+      ctx.closing = true;
       if (ctx.authTimer) {
         clearTimeout(ctx.authTimer);
         ctx.authTimer = null;

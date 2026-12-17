@@ -12,6 +12,7 @@ import {
   encodeFullState,
   encodeStateVector,
   releaseClientDoc,
+  toBase64,
 } from "@/lib/yjs/client";
 import { useRoomStore } from "@/stores/room.store";
 import { useWorkspaceStore } from "@/stores/workspace.store";
@@ -156,13 +157,4 @@ function reportOversize(error: unknown, warned: { current: boolean }): void {
         "Your edits are still local, but they cannot be shared until the file is smaller.",
     });
   }
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let index = 0; index < bytes.length; index += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
-  }
-  return btoa(binary);
 }

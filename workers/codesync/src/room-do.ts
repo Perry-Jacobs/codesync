@@ -2832,6 +2832,7 @@ export class RoomDurableObject {
     return {
       socketId: value?.socketId ?? "unknown",
       participantId: value?.participantId,
+      authDeadline: value?.authDeadline,
       files: Array.isArray(value?.files) ? value.files : [],
       presence: value?.presence ?? {},
       messageCount: value?.messageCount ?? 0,

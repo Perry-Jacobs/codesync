@@ -158,13 +158,12 @@ export function clearFileSubscriptions(roomId: string, fileId: string): void {
 }
 
 export function clearRoomFileSubscriptions(roomId: string): void {
-  const sockets = roomSockets.get(roomId);
-  if (!sockets) return;
-  for (const socket of sockets.values()) {
-    for (const fileId of fileSubscriptions.get(roomId)?.keys() ?? []) {
-      unsubscribeFile(socket, fileId);
-    }
+  const files = fileSubscriptions.get(roomId);
+  if (!files) return;
+  for (const [fileId, subscribers] of files) {
+    for (const socketId of subscribers) releaseDoc(roomId, fileId, socketId);
   }
+  fileSubscriptions.delete(roomId);
 }
 
 export function clearParticipantFileSubscriptions(
@@ -175,9 +174,7 @@ export function clearParticipantFileSubscriptions(
   if (!sockets) return;
   for (const socket of sockets.values()) {
     if (socket.participant?.id !== participantId) continue;
-    for (const fileId of fileSubscriptions.get(roomId)?.keys() ?? []) {
-      unsubscribeFile(socket, fileId);
-    }
+    releaseSocketSubscriptions(roomId, socket.id);
   }
 }
 
@@ -225,6 +222,7 @@ function deliverLocal(payload: BusPayload): void {
     : null;
 
   for (const socket of sockets.values()) {
+    if (socket.closing) continue;
     const targeted =
       options.targetParticipantId !== undefined &&
       socket.participant?.id === options.targetParticipantId;
@@ -254,7 +252,11 @@ function deliverLocal(payload: BusPayload): void {
     socket.sendMessage(message);
     if (targeted && options.closeWith) {
       const { code, reason } = options.closeWith;
-      socket.unbind();
+      // Stop future broadcasts immediately, but keep the socket registered
+      // until its close event runs detachSocket(). Unbinding here used to make
+      // that cleanup skip the room registry and leak the socket, which kept
+      // roomSocketCount above zero and prevented idle-room expiry.
+      socket.closing = true;
       // Let the close frame flush, but do not keep the process alive for it.
       const timer = setTimeout(() => socket.close(code, reason), 120);
       timer.unref?.();

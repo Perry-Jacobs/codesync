@@ -137,7 +137,10 @@ function evictPreviousSocket(
     code: "CONFLICT",
     message: "This session was resumed in another tab or device.",
   });
-  previous.unbind();
+  // Keep the context bound until the close event: detachSocket() needs the
+  // room id to unregister the old socket and release its document references.
+  // The participant's socketId already points at the replacement, so detach
+  // will leave the live identity untouched.
   previous.close(4009, "Session resumed elsewhere");
 }
 
@@ -458,10 +461,20 @@ export async function detachSocket(
   const participant = ctx.participant;
   unregisterSocket(ctx);
   if (!roomId || !participant) return;
+
+  const finish = async (): Promise<void> => {
+    ctx.unbind();
+    if (roomSocketCount(roomId) === 0) {
+      clearRoomPresence(roomId);
+      await scheduleRoomExpiry(roomId);
+      log.info("room idle, ttl armed", { roomId });
+    }
+  };
+
   const fresh = await getParticipant(roomId, participant.id);
   if (!fresh) {
     clearParticipant(roomId, participant.id);
-    ctx.unbind();
+    await finish();
     return;
   }
 
@@ -471,7 +484,7 @@ export async function detachSocket(
       await removeParticipant(roomId, participant.id);
       await notifyWaiting(roomId);
     }
-    ctx.unbind();
+    await finish();
     return;
   }
 
@@ -524,12 +537,7 @@ export async function detachSocket(
     }
   }
 
-  ctx.unbind();
-  if (roomSocketCount(roomId) === 0) {
-    clearRoomPresence(roomId);
-    await scheduleRoomExpiry(roomId);
-    log.info("room idle, ttl armed", { roomId });
-  }
+  await finish();
 }
 
 export async function roomSummary(roomId: string): Promise<RoomRecord | null> {

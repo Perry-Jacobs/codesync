@@ -187,6 +187,9 @@ export async function startGateway(
     // reply behind that request would deadlock until the filesystem timeout.
     let messageTail = Promise.resolve();
     ws.on("message", (data, isBinary) => {
+      // Once a close is in flight (kick, deny, eviction, shutdown), stop
+      // processing frames from the retiring socket.
+      if (ctx.closing) return;
       if (isBinary) {
         ctx.send("error", {
           code: "INVALID_MESSAGE",

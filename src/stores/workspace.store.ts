@@ -68,19 +68,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setFiles: (files) => {
-    const alive = new Set(files.map((file) => file.fileId));
+    const byId = new Map(files.map((file) => [file.fileId, file]));
     const tabs = get()
-      .tabs.filter((tab) => alive.has(tab.fileId))
+      .tabs.filter((tab) => byId.has(tab.fileId))
       .map((tab) => {
-        const file = files.find((entry) => entry.fileId === tab.fileId);
-        return file ? { ...tab, path: file.path } : tab;
+        const file = byId.get(tab.fileId);
+        return file && file.path !== tab.path
+          ? { ...tab, path: file.path }
+          : tab;
       });
     const active = get().activeFileId;
     set({
       files,
       tabs,
       activeFileId:
-        active && alive.has(active) ? active : (tabs[0]?.fileId ?? null),
+        active && byId.has(active) ? active : (tabs[0]?.fileId ?? null),
     });
   },
 
