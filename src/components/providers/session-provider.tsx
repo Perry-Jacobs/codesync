@@ -716,6 +716,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       admissionPendingRef.current = true;
       admittedRef.current = false;
       hostFallbackRef.current = false;
+      // Mark this room as connected before connecting so the room route's
+      // auto-connect effect does not open a second socket right after the
+      // lobby admits the guest and redirects from /join to /room. That second
+      // socket used to drop and re-join the same participant, tearing down
+      // freshly negotiated peer connections while their signals were in flight.
+      autoConnectedFor.current = roomKey;
       clientRef.current?.connect(credentials);
       return true;
     },
@@ -724,6 +730,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const disconnect = useCallback(() => {
     clientRef.current?.disconnect();
+    autoConnectedFor.current = null;
     webrtcBus.resetHistory();
     // An explicit disconnect is a terminal leave. Socket drops that happen on
     // their own never call this and keep the credential for reconnection.
