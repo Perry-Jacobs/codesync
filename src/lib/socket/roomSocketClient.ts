@@ -61,6 +61,8 @@ export class RoomSocketClient {
     this.credentials = { ...credentials };
     this.manualClose = false;
     this.attempts = 0;
+    this.queued = [];
+    this.admitted = false;
     // A reconnect timer scheduled for a previous socket drop must die with
     // this explicit connect, otherwise it fires later and opens a second
     // socket while this one is live (duplicate joins, server-side evictions).
@@ -315,6 +317,7 @@ export class RoomSocketClient {
   private closeSocket(): void {
     const ws = this.socket;
     this.socket = null;
+    this.admitted = false;
     if (!ws) return;
     ws.onopen = null;
     ws.onmessage = null;

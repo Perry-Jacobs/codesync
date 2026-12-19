@@ -1,4 +1,4 @@
-import { proxyToBackend } from "@/lib/backend-proxy";
+import { NO_STORE_HEADERS, proxyToBackend } from "@/lib/backend-proxy";
 
 export const dynamic = "force-dynamic";
 
@@ -8,7 +8,7 @@ export async function GET(request: Request): Promise<Response> {
   if (!key) {
     return Response.json(
       { error: "Missing key", code: "BAD_REQUEST" },
-      { status: 400 },
+      { status: 400, headers: NO_STORE_HEADERS },
     );
   }
   return proxyToBackend(request, `/api/rooms?key=${encodeURIComponent(key)}`);

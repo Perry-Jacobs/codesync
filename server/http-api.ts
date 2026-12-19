@@ -8,6 +8,7 @@ import {
 import { getEnv } from "@/lib/env";
 import { getRedis } from "@/lib/redis";
 import { bumpRedisCounter } from "./rate-limit";
+import { forwardedClientIp } from "./client-ip";
 import { createRoom } from "./rooms/repository";
 import { roomInfoByKey } from "./rooms/info";
 
@@ -43,8 +44,13 @@ export async function handleLegacyHttpApi(
     return createRoomResponse(request);
   }
   if (path.startsWith("/api/rooms/") && request.method === "GET") {
-    const key = decodeURIComponent(path.slice("/api/rooms/".length));
-    if (!key) return apiError(400, "BAD_REQUEST", "Missing key");
+    let key: string | null = null;
+    try {
+      key = decodeURIComponent(path.slice("/api/rooms/".length));
+    } catch {
+      key = null;
+    }
+    if (!key) return apiError(400, "BAD_REQUEST", "Invalid room key");
     return roomInfoResponse(key);
   }
   return null;
@@ -138,21 +144,14 @@ function rtcConfig(): { iceServers: RTCIceServer[]; maxBitrateKbps: number } {
 function clientIdentity(request: IncomingMessage, trustProxy: boolean): string {
   let networkIdentity = request.socket.remoteAddress ?? "unknown";
   if (trustProxy && getEnv().TRUST_PROXY_HOPS > 0) {
-    const forwarded = request.headers["x-forwarded-for"];
-    const list = Array.isArray(forwarded) ? forwarded.join(",") : forwarded;
-    if (list) {
-      // The client supplies the leftmost entries; each trusted proxy appends
-      // the address it actually saw. Skip exactly the trusted hop count so a
-      // spoofed prefix cannot rotate the rate-limit bucket.
-      const parts = list
-        .split(",")
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (parts.length > 0) {
-        const index = Math.max(0, parts.length - getEnv().TRUST_PROXY_HOPS);
-        networkIdentity = parts[index];
-      }
-    }
+    // The client supplies the leftmost entries; each trusted proxy appends
+    // the address it actually saw. Skip exactly the trusted hop count so a
+    // spoofed or truncated prefix cannot rotate the rate-limit bucket.
+    const forwarded = forwardedClientIp(
+      request.headers["x-forwarded-for"],
+      getEnv().TRUST_PROXY_HOPS,
+    );
+    if (forwarded) networkIdentity = forwarded;
   }
   // Limit by network identity only. A client-controlled id must not be able
   // to mint a fresh bucket on every request.

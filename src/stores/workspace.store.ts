@@ -122,14 +122,37 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setSaveState: (save) => set({ save }),
 
   reset: (files, mode, rootName) =>
-    set((state) => ({
-      files,
-      tabs: [],
-      activeFileId: null,
-      mode,
-      rootName,
-      revision: state.revision + 1,
-    })),
+    set((state) => {
+      // A host-folder reload gives every file a fresh id. Carry open tabs over
+      // by path so the editor stays mounted and the user keeps their place.
+      const fileByPath = new Map(
+        files
+          .filter((file) => file.kind === "file")
+          .map((file) => [file.path, file.fileId]),
+      );
+      const activePath = state.tabs.find(
+        (tab) => tab.fileId === state.activeFileId,
+      )?.path;
+      const seen = new Set<string>();
+      const tabs: OpenTab[] = [];
+      for (const tab of state.tabs) {
+        const fileId = fileByPath.get(tab.path);
+        if (!fileId || seen.has(fileId)) continue;
+        seen.add(fileId);
+        tabs.push({ fileId, path: tab.path });
+      }
+      const activeTab = activePath
+        ? tabs.find((tab) => tab.path === activePath)
+        : undefined;
+      return {
+        files,
+        tabs,
+        activeFileId: activeTab?.fileId ?? tabs[0]?.fileId ?? null,
+        mode,
+        rootName,
+        revision: state.revision + 1,
+      };
+    }),
 
   upsertMeta: (meta) =>
     set((state) => {

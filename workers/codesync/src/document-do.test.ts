@@ -164,3 +164,79 @@ test("seeding an emptied document does not resurrect host content", async () => 
   };
   assert.equal(text.content, "");
 });
+
+async function textOf(target: DocumentDurableObject): Promise<string> {
+  return ((await (await get(target, "/text")).json()) as { content: string })
+    .content;
+}
+
+function appendUpdate(base: string, value: string): string {
+  const client = new Y.Doc();
+  Y.applyUpdate(client, bytes(base));
+  const text = client.getText("content");
+  text.insert(text.length, value);
+  return Buffer.from(Y.encodeStateAsUpdate(client)).toString("base64");
+}
+
+test("batch and apply reject malformed updates without mutating the document", async () => {
+  const storage = new MemoryStorage();
+  const target = document(storage);
+  await post(target, "/seed", { content: "hello" });
+  const snapshot = (await (await get(target, "/snapshot")).json()) as {
+    update: string;
+  };
+  const valid = appendUpdate(snapshot.update, "!");
+
+  for (const updates of [
+    [valid, "!!!!"],
+    [valid, "AQIDBA=="],
+    Array.from({ length: 51 }, () => valid),
+  ]) {
+    const response = await post(target, "/apply-batch", { updates });
+    assert.equal(response.status, 400);
+    assert.equal(await textOf(target), "hello");
+  }
+
+  const malformed = await post(target, "/apply", {
+    update: "AQIDBA==",
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal(await textOf(target), "hello");
+
+  // The valid prefix of a rejected batch is applied nowhere, so the same
+  // update still succeeds when submitted on its own.
+  const applied = await post(target, "/apply", { update: valid });
+  assert.equal(applied.status, 200);
+  assert.equal(await textOf(target), "hello!");
+});
+
+test("diff and seed validate inputs and record empty files as seeded", async () => {
+  const storage = new MemoryStorage();
+  const target = document(storage);
+  const seeded = await post(target, "/seed", { content: "" });
+  assert.equal(seeded.status, 200);
+
+  const status = (await (await get(target, "/status")).json()) as {
+    seeded: boolean;
+  };
+  assert.equal(status.seeded, true);
+  const text = (await (await get(target, "/text")).json()) as {
+    content: string;
+    seeded: boolean;
+  };
+  assert.equal(text.content, "");
+  assert.equal(text.seeded, true);
+
+  for (const stateVector of ["!!!!", "/////w=="]) {
+    const response = await get(
+      target,
+      `/diff?stateVector=${encodeURIComponent(stateVector)}`,
+    );
+    assert.equal(response.status, 400);
+  }
+
+  const oversized = await post(target, "/seed", {
+    content: "x".repeat(400_001),
+  });
+  assert.equal(oversized.status, 413);
+});

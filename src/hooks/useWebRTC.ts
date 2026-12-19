@@ -74,6 +74,7 @@ export function useWebRTC(): WebRtcApi {
   const self = useRoomStore((state) => state.self);
   const room = useRoomStore((state) => state.room);
   const status = useRoomStore((state) => state.status);
+  const connection = useRoomStore((state) => state.connection);
   const participants = useRoomStore((state) => state.participants);
   const micEnabled = useMediaStore((state) => state.micEnabled);
   const camEnabled = useMediaStore((state) => state.camEnabled);
@@ -147,12 +148,22 @@ export function useWebRTC(): WebRtcApi {
     };
   }, []);
 
-  // Mesh lifecycle.
+  // Mesh lifecycle. Once admitted, keep the mesh alive across a transient
+  // socket reconnect ("joining") so peer connections and media tracks are not
+  // torn down and renegotiated for a brief network blip. Only terminal states
+  // or a fresh admission sequence reset it.
+  const [everAdmitted, setEverAdmitted] = useState(false);
+  useEffect(() => {
+    if (status === "admitted") setEverAdmitted(true);
+    else if (status !== "joining") setEverAdmitted(false);
+  }, [status]);
+  const meshActive =
+    status === "admitted" || (everAdmitted && status === "joining");
   useEffect(() => {
     // `room_state` contains the participant IDs before the server's
     // authoritative `admitted` message arrives. Starting the mesh at that
     // point can emit an offer while the socket still rejects non-chat frames.
-    if (!selfId || !iceServers || status !== "admitted") return;
+    if (!selfId || !iceServers || !meshActive) return;
     const mesh = new PeerMesh({
       iceServers,
       selfId,
@@ -194,7 +205,7 @@ export function useWebRTC(): WebRtcApi {
       mesh.closeAll();
       meshRef.current = null;
     };
-  }, [iceServers, selfId, send, status]);
+  }, [iceServers, meshActive, selfId, send]);
 
   // Keep peers aligned with the admitted participant list.
   useEffect(() => {
@@ -222,16 +233,31 @@ export function useWebRTC(): WebRtcApi {
     });
   }, []);
 
+  const MAX_PENDING_SIGNALS = 100;
   useEffect(() => {
     return webrtcBus.on((payload) => {
       const mesh = meshRef.current;
       if (!mesh) {
-        pendingSignalsRef.current.push(payload);
+        const pending = pendingSignalsRef.current;
+        if (pending.length >= MAX_PENDING_SIGNALS) pending.shift();
+        pending.push(payload);
         return;
       }
       void mesh.handleSignal(payload.fromId, payload.signal);
     });
   }, []);
+
+  useEffect(() => {
+    if (
+      status === "denied" ||
+      status === "kicked" ||
+      status === "ended" ||
+      status === "error" ||
+      status === "idle"
+    ) {
+      pendingSignalsRef.current = [];
+    }
+  }, [status]);
 
   // Microphone.
   useEffect(() => {
@@ -379,14 +405,24 @@ export function useWebRTC(): WebRtcApi {
   );
 
   // Publish device state so the server can render badges and enforce grants.
+  // Re-send after admission too: a state change made before the socket was
+  // admitted is queued/dropped and would otherwise never reach the server.
   useEffect(() => {
-    if (!selfId) return;
+    if (!selfId || status !== "admitted" || connection !== "open") return;
     send("media_state", {
       mic: micEnabled,
       cam: camEnabled,
       screen: screenSharing,
     });
-  }, [micEnabled, camEnabled, screenSharing, selfId, send]);
+  }, [
+    micEnabled,
+    camEnabled,
+    screenSharing,
+    selfId,
+    send,
+    status,
+    connection,
+  ]);
 
   // Tear everything down when the room unmounts.
   useEffect(() => {

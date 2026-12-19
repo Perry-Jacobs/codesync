@@ -1,6 +1,10 @@
 import * as Y from "yjs";
-import { base64ToBytes, bytesToBase64 } from "./crypto";
-import { MAX_YJS_UPDATE_BYTES } from "./protocol";
+import { base64ToBytes, bytesToBase64, isValidBase64 } from "./crypto";
+import {
+  MAX_CONTENT_CHARS,
+  MAX_YJS_PAYLOAD_CHARS,
+  MAX_YJS_UPDATE_BYTES,
+} from "./protocol";
 
 const SNAPSHOT_KEY = "yjs-snapshot";
 const SEEDED_KEY = "yjs-seeded";
@@ -44,13 +48,29 @@ export class DocumentDurableObject {
           body.updates.length === 0 ||
           body.updates.length > MAX_BATCH_UPDATES ||
           body.updates.some(
-            (update) => typeof update !== "string" || update.length === 0,
+            (update) =>
+              typeof update !== "string" ||
+              update.length === 0 ||
+              update.length > MAX_YJS_PAYLOAD_CHARS,
           )
         ) {
           return jsonError(400, "INVALID_MESSAGE", "Invalid Yjs update batch");
         }
-        const updates = body.updates;
-        const decoded = updates.map((update) => base64ToBytes(update));
+        const decoded: Uint8Array[] = [];
+        for (const update of body.updates) {
+          if (!isValidBase64(update)) {
+            return jsonError(
+              400,
+              "INVALID_MESSAGE",
+              "Invalid base64 Yjs update",
+            );
+          }
+          const bytes = base64ToBytes(update);
+          if (!isValidUpdate(bytes)) {
+            return jsonError(400, "INVALID_MESSAGE", "Malformed Yjs update");
+          }
+          decoded.push(bytes);
+        }
         const total = decoded.reduce((sum, update) => sum + update.length, 0);
         if (total > MAX_YJS_UPDATE_BYTES) {
           return jsonError(413, "PAYLOAD_TOO_LARGE", "Update batch too large");
@@ -58,14 +78,33 @@ export class DocumentDurableObject {
         return this.enqueue(async () => {
           const doc = await this.load();
           const stored: Record<string, ArrayBuffer> = {};
-          for (const bytes of decoded) {
-            Y.applyUpdate(doc, bytes, "codesync");
-            const value = toArrayBuffer(bytes);
-            stored[logKey()] = value;
-            this.logCount += 1;
-            this.logBytes += value.byteLength;
+          let logCount = this.logCount;
+          let logBytes = this.logBytes;
+          try {
+            for (const bytes of decoded) {
+              Y.applyUpdate(doc, bytes, "codesync");
+              const value = toArrayBuffer(bytes);
+              stored[logKey()] = value;
+              logCount += 1;
+              logBytes += value.byteLength;
+            }
+          } catch {
+            this.discardLoadedDoc();
+            return jsonError(400, "INVALID_MESSAGE", "Malformed Yjs update");
           }
-          await this.state.storage.put({ ...stored, [SEEDED_KEY]: true });
+          if (doc.getText("content").length > MAX_CONTENT_CHARS) {
+            this.discardLoadedDoc();
+            return jsonError(413, "PAYLOAD_TOO_LARGE", "Document is too large");
+          }
+          try {
+            await this.state.storage.put({ ...stored, [SEEDED_KEY]: true });
+          } catch (error) {
+            // Never leave updates applied only in memory: reload from storage.
+            this.discardLoadedDoc();
+            throw error;
+          }
+          this.logCount = logCount;
+          this.logBytes = logBytes;
           if (
             this.logCount >= COMPACT_EVERY ||
             this.logBytes >= COMPACT_BYTES
@@ -81,22 +120,49 @@ export class DocumentDurableObject {
         if (typeof body.update !== "string" || body.update.length === 0) {
           return jsonError(400, "INVALID_MESSAGE", "Missing Yjs update");
         }
-        const update = body.update;
+        if (body.update.length > MAX_YJS_PAYLOAD_CHARS) {
+          return jsonError(413, "PAYLOAD_TOO_LARGE", "Update too large");
+        }
+        if (!isValidBase64(body.update)) {
+          return jsonError(400, "INVALID_MESSAGE", "Invalid base64 Yjs update");
+        }
+        const bytes = base64ToBytes(body.update);
+        if (bytes.length > MAX_YJS_UPDATE_BYTES) {
+          return jsonError(413, "PAYLOAD_TOO_LARGE", "Update too large");
+        }
+        if (!isValidUpdate(bytes)) {
+          return jsonError(400, "INVALID_MESSAGE", "Malformed Yjs update");
+        }
         return this.enqueue(async () => {
           const doc = await this.load();
-          const bytes = base64ToBytes(update);
-          Y.applyUpdate(doc, bytes, "codesync");
+          try {
+            Y.applyUpdate(doc, bytes, "codesync");
+          } catch {
+            this.discardLoadedDoc();
+            return jsonError(400, "INVALID_MESSAGE", "Malformed Yjs update");
+          }
+          if (doc.getText("content").length > MAX_CONTENT_CHARS) {
+            this.discardLoadedDoc();
+            return jsonError(413, "PAYLOAD_TOO_LARGE", "Document is too large");
+          }
           const stored = toArrayBuffer(bytes);
-          this.logCount += 1;
-          this.logBytes += stored.byteLength;
-          // The Y.Doc is now authoritative even if it was never seeded. Without
-          // this flag a later /seed could re-insert stale disk content over an
-          // edit that arrived on a cold document. One atomic write also keeps
-          // the per-keystroke cost proportional to the update, not the document.
-          await this.state.storage.put({
-            [logKey()]: stored,
-            [SEEDED_KEY]: true,
-          });
+          const logCount = this.logCount + 1;
+          const logBytes = this.logBytes + stored.byteLength;
+          try {
+            // The Y.Doc is now authoritative even if it was never seeded. Without
+            // this flag a later /seed could re-insert stale disk content over an
+            // edit that arrived on a cold document. One atomic write also keeps
+            // the per-keystroke cost proportional to the update, not the document.
+            await this.state.storage.put({
+              [logKey()]: stored,
+              [SEEDED_KEY]: true,
+            });
+          } catch (error) {
+            this.discardLoadedDoc();
+            throw error;
+          }
+          this.logCount = logCount;
+          this.logBytes = logBytes;
           if (
             this.logCount >= COMPACT_EVERY ||
             this.logBytes >= COMPACT_BYTES
@@ -111,6 +177,9 @@ export class DocumentDurableObject {
         const body = (await request.json()) as SeedBody;
         if (typeof body.content !== "string") {
           return jsonError(400, "INVALID_MESSAGE", "Missing document content");
+        }
+        if (body.content.length > MAX_CONTENT_CHARS) {
+          return jsonError(413, "PAYLOAD_TOO_LARGE", "Document is too large");
         }
         const content = body.content;
         return this.enqueue(async () => {
@@ -142,12 +211,16 @@ export class DocumentDurableObject {
 
       if (request.method === "GET" && url.pathname === "/status") {
         return this.enqueue(async () => {
+          // Fast path: once the seeded flag is durable, avoid replaying the
+          // snapshot and log just to answer status for every cold-file check.
+          if ((await this.state.storage.get<boolean>(SEEDED_KEY)) === true) {
+            return json({ seeded: true });
+          }
           const doc = await this.load();
           // Same migration rule as /text: a pre-flag document that already has
           // text must not be re-read from the host and seeded over itself.
-          const seeded =
-            (await this.state.storage.get<boolean>(SEEDED_KEY)) === true ||
-            doc.getText("content").length > 0;
+          const seeded = doc.getText("content").length > 0;
+          if (seeded) await this.state.storage.put(SEEDED_KEY, true);
           return json({ seeded });
         });
       }
@@ -164,13 +237,32 @@ export class DocumentDurableObject {
 
       if (request.method === "GET" && url.pathname === "/diff") {
         const encodedVector = url.searchParams.get("stateVector");
-        const vector = encodedVector ? base64ToBytes(encodedVector) : undefined;
+        if (
+          encodedVector &&
+          (encodedVector.length > MAX_YJS_PAYLOAD_CHARS ||
+            !isValidBase64(encodedVector))
+        ) {
+          return jsonError(400, "INVALID_MESSAGE", "Invalid state vector");
+        }
+        let vector: Uint8Array | undefined;
+        if (encodedVector) {
+          try {
+            vector = base64ToBytes(encodedVector);
+          } catch {
+            return jsonError(400, "INVALID_MESSAGE", "Invalid state vector");
+          }
+        }
         return this.enqueue(async () => {
           const doc = await this.load();
-          const update = Y.encodeStateAsUpdate(
-            doc,
-            vector?.length ? vector : undefined,
-          );
+          let update: Uint8Array;
+          try {
+            update = Y.encodeStateAsUpdate(
+              doc,
+              vector?.length ? vector : undefined,
+            );
+          } catch {
+            return jsonError(400, "INVALID_MESSAGE", "Invalid state vector");
+          }
           return json({
             update: bytesToBase64(update),
             kind: vector?.length ? "diff" : "snapshot",
@@ -220,6 +312,8 @@ export class DocumentDurableObject {
   private async load(): Promise<Y.Doc> {
     if (this.doc) return this.doc;
     const doc = new Y.Doc();
+    this.logCount = 0;
+    this.logBytes = 0;
     const stored = await this.state.storage.get<ArrayBuffer>(SNAPSHOT_KEY);
     if (stored) Y.applyUpdate(doc, new Uint8Array(stored));
     const logs = await this.state.storage.list<ArrayBuffer>({
@@ -232,6 +326,12 @@ export class DocumentDurableObject {
     }
     this.doc = doc;
     return doc;
+  }
+
+  private discardLoadedDoc(): void {
+    this.doc = null;
+    this.logCount = 0;
+    this.logBytes = 0;
   }
 
   private async persist(doc: Y.Doc): Promise<void> {
@@ -254,6 +354,15 @@ export class DocumentDurableObject {
     }
     this.logCount = 0;
     this.logBytes = 0;
+  }
+}
+
+function isValidUpdate(bytes: Uint8Array): boolean {
+  try {
+    Y.decodeUpdate(bytes);
+    return true;
+  } catch {
+    return false;
   }
 }
 

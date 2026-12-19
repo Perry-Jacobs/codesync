@@ -7,6 +7,7 @@ import {
   WS_HEARTBEAT_MS,
 } from "@/lib/ws-protocol";
 import { getEnv } from "@/lib/env";
+import { forwardedClientIp } from "../client-ip";
 import { createLogger } from "../logger";
 import { createSocketContext, type SocketContext } from "./connection";
 import { routeMessage } from "./router";
@@ -44,19 +45,14 @@ function clientIp(
   header: string | string[] | undefined,
   fallback: string | undefined,
 ): string {
-  const hops = getEnv().TRUST_PROXY_HOPS;
-  if (getEnv().TRUST_PROXY_HEADERS === "true" && hops > 0) {
-    const forwarded = Array.isArray(header) ? header.join(",") : header;
-    if (forwarded) {
-      // Same rule as the HTTP API: skip exactly the configured trusted hops.
-      const parts = forwarded
-        .split(",")
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (parts.length > 0) {
-        return parts[Math.max(0, parts.length - hops)];
-      }
-    }
+  if (getEnv().TRUST_PROXY_HEADERS === "true") {
+    // Same rule as the HTTP API: skip exactly the configured trusted hops and
+    // fall back to the socket address when the chain is client-supplied.
+    const forwarded = forwardedClientIp(
+      header,
+      getEnv().TRUST_PROXY_HOPS,
+    );
+    if (forwarded) return forwarded;
   }
   return fallback ?? "unknown";
 }

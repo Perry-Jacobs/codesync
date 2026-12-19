@@ -79,7 +79,9 @@ export function SidePanel({
         aria-label="Session panels"
         className={cn(
           "flex shrink-0 items-center gap-1.5 border-b border-border bg-muted/20",
-          variant === "drawer" ? "h-12 px-3" : "h-10 px-2.5",
+          // The drawer's close button floats at `right-4 top-4`; reserve its
+          // slot so it never overlaps the Chat tab.
+          variant === "drawer" ? "h-12 pl-3 pr-11" : "h-10 px-2.5",
         )}
       >
         {tabButton("people", "People", <Users className="h-3 w-3" />)}

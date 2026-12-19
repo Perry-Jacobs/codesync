@@ -16,12 +16,30 @@ interface DocEntry {
   lastUsed: number;
   /** Failed CAS attempts for the current dirty state; drives the retry cap. */
   persistAttempts: number;
+  /** Set when the document is removed; queued persists must then bail out. */
+  deleted: boolean;
 }
 
 const docs = new Map<string, DocEntry>();
 const acquiring = new Map<string, Promise<DocEntry>>();
+/** Serializes snapshot writes and deletes per document key. */
+const persistQueues = new Map<string, Promise<void>>();
 
 const docKey = (roomId: string, fileId: string) => `${roomId}:${fileId}`;
+
+function enqueuePersist(key: string, task: () => Promise<void>): Promise<void> {
+  const previous = persistQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  persistQueues.set(key, tail);
+  void tail.finally(() => {
+    if (persistQueues.get(key) === tail) persistQueues.delete(key);
+  });
+  return run;
+}
 
 function textOf(doc: Y.Doc): Y.Text {
   return doc.getText("content");
@@ -94,6 +112,7 @@ export async function acquireDoc(
         timer: null,
         lastUsed: Date.now(),
         persistAttempts: 0,
+        deleted: false,
       };
       docs.set(key, entry);
       evictIfNeeded(key);
@@ -165,8 +184,22 @@ export function applyDocSnapshot(
 export function discardDoc(roomId: string, fileId: string): void {
   const key = docKey(roomId, fileId);
   const entry = docs.get(key);
-  if (entry?.timer) clearTimeout(entry.timer);
+  if (entry) {
+    entry.deleted = true;
+    if (entry.timer) clearTimeout(entry.timer);
+  }
   docs.delete(key);
+}
+
+/** Drops every in-memory document for a room without persisting or deleting. */
+export function discardRoomDocs(roomId: string): void {
+  const prefix = `${roomId}:`;
+  for (const [key, entry] of docs) {
+    if (!key.startsWith(prefix)) continue;
+    entry.deleted = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    docs.delete(key);
+  }
 }
 
 export function applyUpdate(
@@ -256,26 +289,39 @@ export function readPlainText(roomId: string, fileId: string): string | null {
 }
 
 function markDirty(roomId: string, fileId: string, entry: DocEntry): void {
+  if (entry.deleted) return;
   entry.dirty = true;
   // A document that exhausted its retry budget gets a fresh chance when new
   // edits arrive; otherwise it would stay dirty in memory forever.
   if (entry.persistAttempts >= MAX_PERSIST_ATTEMPTS) entry.persistAttempts = 0;
   if (entry.timer) return;
+  const key = docKey(roomId, fileId);
   entry.timer = setTimeout(() => {
     entry.timer = null;
-    void persist(roomId, fileId, entry);
+    void persistKey(key, roomId, fileId, entry);
   }, PERSIST_DEBOUNCE_MS);
+  entry.timer.unref?.();
 }
 
 const MAX_PERSIST_ATTEMPTS = 5;
 const PERSIST_RETRY_MS = 2_000;
 
-async function persist(
+function persistKey(
+  key: string,
   roomId: string,
   fileId: string,
   entry: DocEntry,
 ): Promise<void> {
-  if (!entry.dirty) return;
+  return enqueuePersist(key, () => persistNow(roomId, fileId, entry));
+}
+
+async function persistNow(
+  roomId: string,
+  fileId: string,
+  entry: DocEntry,
+): Promise<void> {
+  const key = docKey(roomId, fileId);
+  if (entry.deleted || docs.get(key) !== entry || !entry.dirty) return;
   entry.dirty = false;
   try {
     const localSnapshot = Buffer.from(Y.encodeStateAsUpdate(entry.doc));
@@ -286,7 +332,11 @@ async function persist(
     // atomic compare-and-set. Concurrent gateway instances may both write, but
     // a stale snapshot can no longer overwrite a newer CRDT update.
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      // The entry may have been deleted or replaced while this persist was
+      // waiting in the queue or on Redis.
+      if (entry.deleted || docs.get(key) !== entry) return;
       const current = await getRedis().getBuffer(redisKey);
+      if (entry.deleted || docs.get(key) !== entry) return;
       let merged = localSnapshot;
       if (current) {
         const mergedDoc = new Y.Doc();
@@ -294,6 +344,7 @@ async function persist(
         Y.applyUpdate(mergedDoc, localSnapshot, "local");
         merged = Buffer.from(Y.encodeStateAsUpdate(mergedDoc));
       }
+      if (entry.deleted || docs.get(key) !== entry) return;
       const result = await getRedis().eval(
         `
           local current = redis.call('GET', KEYS[1])
@@ -322,6 +373,7 @@ async function persist(
     }
     throw new Error("snapshot changed too frequently to persist");
   } catch (error) {
+    if (entry.deleted) return;
     entry.dirty = true;
     entry.persistAttempts += 1;
     log.error("snapshot failed", {
@@ -336,10 +388,19 @@ async function persist(
     if (entry.persistAttempts < MAX_PERSIST_ATTEMPTS && !entry.timer) {
       entry.timer = setTimeout(() => {
         entry.timer = null;
-        void persist(roomId, fileId, entry);
+        void persistKey(key, roomId, fileId, entry);
       }, PERSIST_RETRY_MS);
+      entry.timer.unref?.();
     }
   }
+}
+
+function persist(
+  roomId: string,
+  fileId: string,
+  entry: DocEntry,
+): Promise<void> {
+  return persistKey(docKey(roomId, fileId), roomId, fileId, entry);
 }
 
 async function flushKey(key: string): Promise<void> {
@@ -365,22 +426,38 @@ export async function flushAll(): Promise<void> {
 
 export async function deleteDoc(roomId: string, fileId: string): Promise<void> {
   const key = docKey(roomId, fileId);
-  await flushKey(key);
   const entry = docs.get(key);
-  if (entry?.timer) clearTimeout(entry.timer);
+  if (entry) {
+    entry.deleted = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+  }
   docs.delete(key);
-  await getRedis().del(keys.doc(roomId, fileId));
+  // Queue the delete behind any in-flight persist for this key so a stale
+  // write cannot recreate the snapshot after it was removed.
+  await enqueuePersist(key, async () => {
+    await getRedis().del(keys.doc(roomId, fileId));
+  });
 }
 
 export async function clearRoomDocs(roomId: string): Promise<void> {
-  for (const key of [...docs.keys()]) {
-    if (key.startsWith(`${roomId}:`)) {
-      await flushKey(key);
-      const entry = docs.get(key);
-      if (entry?.timer) clearTimeout(entry.timer);
-      docs.delete(key);
-    }
+  const prefix = `${roomId}:`;
+  const removed: Array<{ key: string; fileId: string }> = [];
+  for (const [key, entry] of docs) {
+    if (!key.startsWith(prefix)) continue;
+    entry.deleted = true;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    docs.delete(key);
+    removed.push({ key, fileId: key.slice(prefix.length) });
   }
+  await Promise.allSettled(
+    removed.map(({ key, fileId }) =>
+      enqueuePersist(key, async () => {
+        await getRedis().del(keys.doc(roomId, fileId));
+      }),
+    ),
+  );
   const redis = getRedis();
   let cursor = "0";
   do {

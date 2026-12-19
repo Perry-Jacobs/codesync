@@ -20,6 +20,7 @@ import {
 } from "../../rooms/repository";
 import {
   issueReconnectToken,
+  revokeReconnectToken,
   verifyHostToken,
   verifyReconnectToken,
 } from "../../rooms/tokens";
@@ -223,6 +224,7 @@ export async function handleJoinRoom(
       throw new WsError(rejection.code, rejection.message);
     }
     await joinAsExisting(ctx, room, existing, data, "reconnect");
+    await revokeReconnectToken(claims.jti);
     return;
   }
 

@@ -142,9 +142,11 @@ export function RoomShell({ roomKey }: { roomKey: string }) {
     const first = files.find((file) => file.kind === "file");
     if (!first) return;
     openedInitialFile.current = true;
+    // A workspace replacement carries matching tabs across; only auto-open
+    // when the new workspace has no surviving open file.
+    if (useWorkspaceStore.getState().tabs.length > 0) return;
     openFile({ fileId: first.fileId, path: first.path });
-    send("file_op", { op: "open", fileId: first.fileId, path: first.path });
-  }, [files, openFile, send, status]);
+  }, [files, openFile, status]);
 
   const toggleFiles = (): void => {
     if (window.matchMedia("(max-width: 767px)").matches) {
@@ -314,7 +316,11 @@ export function RoomShell({ roomKey }: { roomKey: string }) {
             <SheetTitle>Workspace files</SheetTitle>
             <SheetDescription>Files in this session</SheetDescription>
           </SheetHeader>
-          <FileTree host={host} onFileOpen={() => setMobileFiles(false)} />
+          <FileTree
+            host={host}
+            reserveCloseSpace
+            onFileOpen={() => setMobileFiles(false)}
+          />
         </SheetContent>
       </Sheet>
 

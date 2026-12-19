@@ -28,6 +28,7 @@ import {
 } from "../../rooms/types";
 import { WsError } from "../../errors";
 import { createLogger } from "../../logger";
+import { assignedRole } from "../role";
 import {
   closeRoomSockets,
   emit,
@@ -70,13 +71,6 @@ async function requireContext(ctx: SocketContext): Promise<RoomContext> {
   }
   ctx.participant = fresh;
   return { room, actor: fresh };
-}
-
-function assignedRole(payload: Record<string, unknown> | undefined): Role {
-  const value = payload?.role;
-  return value === "CO_HOST" || value === "EDITOR" || value === "VIEWER"
-    ? value
-    : "VIEWER";
 }
 
 async function persistGrant(
@@ -471,7 +465,8 @@ export async function handleHostAction(
       const ended = await endRoom(room.id);
       if (!ended) throw new WsError("ROOM_NOT_FOUND", "Room no longer exists");
       publishFsCancellation(room.id, "Session ended");
-      await flushAll();
+      // clearRoomDocs flushes/serializes and deletes only this room's docs.
+      // A global flushAll() here also persisted unrelated rooms for nothing.
       await clearRoomDocs(room.id);
       emit(room.id, "room_ended", { reason: "host_ended" }, {});
       setTimeout(

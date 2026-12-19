@@ -6,11 +6,14 @@ import { clearParticipant, recordPresence } from "./presence-store";
 export interface RemoteRoomMessageResult {
   participantIdToClear: string | null;
   clearFileSubscriptions: boolean;
+  /** A workspace reset or session end invalidates every cached document. */
+  discardRoomDocs: boolean;
 }
 
 const NO_CLEANUP: RemoteRoomMessageResult = {
   participantIdToClear: null,
   clearFileSubscriptions: false,
+  discardRoomDocs: false,
 };
 
 export function applyRemoteRoomMessage(
@@ -50,6 +53,7 @@ export function applyRemoteRoomMessage(
       return {
         participantIdToClear: message.data.participantId,
         clearFileSubscriptions: true,
+        discardRoomDocs: false,
       };
     case "permission_changed": {
       for (const socket of sockets) {
@@ -71,10 +75,18 @@ export function applyRemoteRoomMessage(
           // Keep subscriptions for read-only collaborators; local-folder
           // updates are gated by the refreshed socket ACL.
           clearFileSubscriptions: false,
+          discardRoomDocs: false,
         };
       }
       return NO_CLEANUP;
     }
+    case "workspace_reset":
+    case "room_ended":
+      return {
+        participantIdToClear: null,
+        clearFileSubscriptions: true,
+        discardRoomDocs: true,
+      };
   }
   return NO_CLEANUP;
 }

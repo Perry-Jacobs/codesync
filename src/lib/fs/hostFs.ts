@@ -250,11 +250,20 @@ async function copyDirectoryTo(
   source: DirHandleLike,
   destinationParent: DirHandleLike,
   name: string,
+  counts: { entries: number } = { entries: 0 },
+  depth = 0,
 ): Promise<void> {
+  if (depth > MAX_DEPTH) {
+    throw new Error("Folder is nested too deeply to move");
+  }
   const target = await destinationParent.getDirectoryHandle(name, {
     create: true,
   });
   for await (const entry of source.values()) {
+    counts.entries += 1;
+    if (counts.entries > MAX_ENTRIES) {
+      throw new Error("Folder has too many entries to move");
+    }
     if (entry.kind === "file") {
       await copyFileTo(entry as FileSystemFileHandle, target, entry.name);
     } else {
@@ -262,6 +271,8 @@ async function copyDirectoryTo(
         entry as unknown as DirHandleLike,
         target,
         entry.name,
+        counts,
+        depth + 1,
       );
     }
   }
@@ -282,6 +293,12 @@ export async function renameEntry(
     .catch(() => parent.getDirectoryHandle(name, { create: false }))
     .catch(() => null);
   if (!source) throw new Error("Entry no longer exists on disk");
+  if (
+    source.kind === "directory" &&
+    (to === from || to.startsWith(`${from}/`))
+  ) {
+    throw new Error("Cannot move a folder into itself");
+  }
 
   const destinationParent = await resolveDirectory(root, destinationParentPath);
   if (await entryExists(destinationParent, destinationName)) {

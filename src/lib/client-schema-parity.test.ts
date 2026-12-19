@@ -72,6 +72,38 @@ const cases: Array<{ name: string; raw: string }> = [
     }),
   },
   {
+    name: "yjs update with invalid base64 characters",
+    raw: JSON.stringify({
+      ...envelope,
+      type: "yjs_update",
+      data: { fileId, update: "!!!!" },
+    }),
+  },
+  {
+    name: "yjs update with invalid base64 padding length",
+    raw: JSON.stringify({
+      ...envelope,
+      type: "yjs_update",
+      data: { fileId, update: "AAAAA" },
+    }),
+  },
+  {
+    name: "yjs sync request with invalid state vector",
+    raw: JSON.stringify({
+      ...envelope,
+      type: "yjs_sync_request",
+      data: { fileId, stateVector: "%%%%" },
+    }),
+  },
+  {
+    name: "yjs sync request with an empty state vector",
+    raw: JSON.stringify({
+      ...envelope,
+      type: "yjs_sync_request",
+      data: { fileId, stateVector: "" },
+    }),
+  },
+  {
     name: "unknown type",
     raw: JSON.stringify({ ...envelope, type: "nope", data: {} }),
   },

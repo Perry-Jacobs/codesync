@@ -17,7 +17,18 @@ const STATE_KEY = "room-creation-rate-limits";
 const MAX_TRACKED_IDENTITIES = 5_000;
 
 export class RateLimitDurableObject {
+  private operation: Promise<unknown> = Promise.resolve();
+
   constructor(private readonly state: DurableObjectState) {}
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.operation.then(operation, operation);
+    this.operation = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
 
   async fetch(request: Request): Promise<Response> {
     if (
@@ -41,36 +52,41 @@ export class RateLimitDurableObject {
       return json({ error: "Invalid rate-limit request" }, 400);
     }
 
-    const now = Date.now();
-    const stored = await this.state.storage.get<RateLimitState>(STATE_KEY);
-    const entries = stored?.entries ?? {};
-    const current = entries[body.identity];
-    const entry =
-      !current || current.resetAt <= now
-        ? { count: 1, resetAt: now + body.windowMs }
-        : { count: current.count + 1, resetAt: current.resetAt };
+    const identity = body.identity;
+    const limit = body.limit;
+    const windowMs = body.windowMs;
+    return this.enqueue(async () => {
+      const now = Date.now();
+      const stored = await this.state.storage.get<RateLimitState>(STATE_KEY);
+      const entries = stored?.entries ?? {};
+      const current = entries[identity];
+      const entry =
+        !current || current.resetAt <= now
+          ? { count: 1, resetAt: now + windowMs }
+          : { count: current.count + 1, resetAt: current.resetAt };
 
-    entries[body.identity] = entry;
+      entries[identity] = entry;
 
-    const expired = Object.entries(entries).filter(
-      ([, value]) => value.resetAt <= now,
-    );
-    for (const [identity] of expired) delete entries[identity];
-    const trackedCount = Object.keys(entries).length;
-    if (trackedCount > MAX_TRACKED_IDENTITIES) {
-      const oldest = Object.entries(entries).sort(
-        ([, left], [, right]) => left.resetAt - right.resetAt,
+      const expired = Object.entries(entries).filter(
+        ([, value]) => value.resetAt <= now,
       );
-      const overflow = trackedCount - MAX_TRACKED_IDENTITIES;
-      for (const [identity] of oldest.slice(0, overflow)) {
-        delete entries[identity];
+      for (const [identity] of expired) delete entries[identity];
+      const trackedCount = Object.keys(entries).length;
+      if (trackedCount > MAX_TRACKED_IDENTITIES) {
+        const oldest = Object.entries(entries).sort(
+          ([, left], [, right]) => left.resetAt - right.resetAt,
+        );
+        const overflow = trackedCount - MAX_TRACKED_IDENTITIES;
+        for (const [identity] of oldest.slice(0, overflow)) {
+          delete entries[identity];
+        }
       }
-    }
 
-    await this.state.storage.put(STATE_KEY, { entries });
-    return json({
-      allowed: entry.count <= body.limit,
-      resetAt: entry.resetAt,
+      await this.state.storage.put(STATE_KEY, { entries });
+      return json({
+        allowed: entry.count <= limit,
+        resetAt: entry.resetAt,
+      });
     });
   }
 }

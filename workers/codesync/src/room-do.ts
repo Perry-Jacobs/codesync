@@ -41,6 +41,7 @@ import { moveWorkspacePath } from "./workspace-paths";
 import {
   workspaceMoveConflict,
   workspacePathConflict,
+  type WorkspacePathEntry,
 } from "./workspace-paths";
 
 interface RoomRecord {
@@ -192,17 +193,26 @@ export class RoomDurableObject {
       draining: Promise<void> | null;
     }
   >();
+  /** Deduplicates cold-document host reads while a seed is in flight. */
+  private readonly pendingSeeds = new Map<string, Promise<void>>();
+  /** Throttles repeated permission requests from the same participant. */
+  private readonly permissionRequestAt = new Map<string, number>();
 
   // Persisted alongside the timers so hibernation does not drop the last
   // second of host-disk writes; the alarm flushes whatever is left.
   private async persistPendingHostWrites(
     extra: PendingHostWrite[] = [],
+    options: { replace?: boolean; remove?: string[] } = {},
   ): Promise<void> {
-    // Keep failures already taken off the in-memory map (for example after an
-    // alarm flush failed because the host was offline). A live entry for the
-    // same file wins because it has newer metadata/content.
     const pendingByFile = new Map<string, PendingHostWrite>();
+    if (!options.replace) {
+      const stored =
+        (await this.ctx.storage.get<PendingHostWrite[]>(PENDING_WRITES_KEY)) ??
+        [];
+      for (const item of stored) pendingByFile.set(item.fileId, item);
+    }
     for (const item of extra) pendingByFile.set(item.fileId, item);
+    for (const fileId of options.remove ?? []) pendingByFile.delete(fileId);
     for (const { actorId, file } of this.pendingHostWrites.values()) {
       pendingByFile.set(file.fileId, {
         actorId,
@@ -405,7 +415,7 @@ export class RoomDurableObject {
           failedWrites.push(item);
         }
       }
-      await this.persistPendingHostWrites(failedWrites);
+      await this.persistPendingHostWrites(failedWrites, { replace: true });
       if (failedWrites.length > 0) {
         const retryAt = Date.now() + HOST_WRITE_RETRY_MS;
         next = next === null ? retryAt : Math.min(next, retryAt);
@@ -418,6 +428,43 @@ export class RoomDurableObject {
 
     const state = await this.readState();
     if (state) {
+      const staleBefore = now - 60_000;
+      const staleParticipantIds = Object.entries(state.participants)
+        .filter(
+          ([id, participant]) =>
+            id !== state.room.hostParticipantId &&
+            participant.state === "ADMITTED" &&
+            participant.socketId === null &&
+            participant.lastSeenAt < staleBefore,
+        )
+        .map(([id]) => id);
+      const staleRequestIds = Object.entries(state.pendingFs)
+        .filter(([, request]) => now - request.createdAt > FS_TIMEOUT_MS)
+        .map(([id]) => id);
+      if (staleParticipantIds.length > 0 || staleRequestIds.length > 0) {
+        await this.updateState((current) => {
+          for (const id of staleParticipantIds) {
+            const participant = current.participants[id];
+            if (
+              !participant ||
+              participant.id === current.room.hostParticipantId ||
+              participant.state !== "ADMITTED" ||
+              participant.socketId !== null ||
+              participant.lastSeenAt >= staleBefore
+            ) {
+              continue;
+            }
+            delete current.participants[id];
+            for (const [hash, credential] of Object.entries(
+              current.reconnectCredentials,
+            )) {
+              if (credential.participantId === id)
+                delete current.reconnectCredentials[hash];
+            }
+          }
+          for (const id of staleRequestIds) delete current.pendingFs[id];
+        });
+      }
       const detachAt = await this.ctx.storage.get<number>(HOST_DETACH_KEY);
       if (detachAt !== undefined) {
         if (now >= detachAt) {
@@ -446,7 +493,7 @@ export class RoomDurableObject {
           return;
         }
         if (next === null || purgeAt < next) next = purgeAt;
-        if (next !== null) await this.ctx.storage.setAlarm(next);
+        if (next !== null) await this.scheduleAlarmAt(next);
         return;
       }
       const ttl = integerEnv(this.env.ROOM_TTL_SECONDS, 3600) * 1000;
@@ -461,11 +508,18 @@ export class RoomDurableObject {
       const candidate = sockets === 0 ? expiry : now + ttl;
       if (next === null || candidate < next) next = candidate;
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    if (next !== null) await this.scheduleAlarmAt(next);
   }
 
   private async purgeExpiredRoom(state: DurableRoomState): Promise<void> {
     await this.clearPendingHostWrites();
+    for (const webSocket of this.ctx.getWebSockets()) {
+      try {
+        webSocket.close(WS_CLOSE.ROOM_ENDED, "Session ended");
+      } catch {
+        // The socket may already be closed by the runtime.
+      }
+    }
     await Promise.allSettled(
       state.files
         .filter((entry) => entry.kind === "file")
@@ -479,6 +533,7 @@ export class RoomDurableObject {
       resolve({ ok: false, error: "This session has expired" });
     }
     this.pendingResponses.clear();
+    this.permissionRequestAt.clear();
     await this.ctx.storage.deleteAll();
   }
 
@@ -681,7 +736,9 @@ export class RoomDurableObject {
         await this.sendPermissionRequests(actor, "edit", message.data.note);
         return;
       case "request_speak":
-        await this.sendPermissionRequests(actor, "speak");
+        if (message.data.enabled) {
+          await this.sendPermissionRequests(actor, "speak");
+        }
         return;
       case "webrtc_signal":
         await this.handleWebrtc(actor, message.data);
@@ -984,6 +1041,10 @@ export class RoomDurableObject {
       return participant;
     });
     if (changed) {
+      for (const key of this.permissionRequestAt.keys()) {
+        if (key.startsWith(`${participantId}:`))
+          this.permissionRequestAt.delete(key);
+      }
       this.clearParticipantPresence(participantId);
       this.clearParticipantFileSubscriptions(participantId);
       await this.broadcast("participant_left", {
@@ -1015,11 +1076,18 @@ export class RoomDurableObject {
       at: Date.now(),
       clientMsgId: data.clientMsgId,
     };
-    await this.updateState((state) => {
+    const sent = await this.updateState((state) => {
+      const current = state.participants[actor.id];
+      if (!current || current.state !== "ADMITTED") return false;
+      if (!hasCapability(current, "chat")) return false;
       state.chat.push(message);
       if (state.chat.length > MAX_CHAT_MESSAGES)
         state.chat.splice(0, state.chat.length - MAX_CHAT_MESSAGES);
+      return true;
     });
+    if (!sent) {
+      throw new RoomError("FORBIDDEN", "You cannot send messages in this room");
+    }
     await this.broadcast("chat_message", { message });
   }
 
@@ -1029,8 +1097,15 @@ export class RoomDurableObject {
   ): Promise<void> {
     const state = await this.readState();
     if (!state) throw new RoomError("ROOM_NOT_FOUND", "Room no longer exists");
-    const canSpeak = hasCapability(actor, "speak");
-    const canScreen = canScreenShare(actor, state.room.allowGuestScreenShare);
+    const currentActor = state.participants[actor.id];
+    if (!currentActor || currentActor.state !== "ADMITTED") {
+      throw new RoomError("NOT_ADMITTED", "You are not admitted to this room");
+    }
+    const canSpeak = hasCapability(currentActor, "speak");
+    const canScreen = canScreenShare(
+      currentActor,
+      state.room.allowGuestScreenShare,
+    );
     const next = await this.updateParticipant(actor.id, {
       mic: data.mic && canSpeak,
       cam: data.cam,
@@ -1143,16 +1218,7 @@ export class RoomDurableObject {
     const existing = this.pendingHostWrites.get(file.fileId);
     if (existing) clearTimeout(existing.timer);
     const timer = setTimeout(() => {
-      void this.flushHostWrite(actorId, file)
-        .catch(() => undefined)
-        .finally(() => {
-          const latest = this.pendingHostWrites.get(file.fileId);
-          // A newer keystroke replaced this timer; leave its entry alone.
-          if (latest?.timer === timer) {
-            this.pendingHostWrites.delete(file.fileId);
-            void this.persistPendingHostWrites().catch(() => undefined);
-          }
-        });
+      void this.runScheduledHostWrite(actorId, file, timer);
     }, HOST_WRITE_DEBOUNCE_MS);
     this.pendingHostWrites.set(file.fileId, { timer, actorId, file });
     if (!existing || existing.file.path !== file.path) {
@@ -1162,6 +1228,32 @@ export class RoomDurableObject {
         await this.scheduleAlarmAt(Date.now() + HOST_WRITE_DEBOUNCE_MS);
       } catch {
         // A failed auxiliary write must not reject the Yjs edit itself.
+      }
+    }
+  }
+
+  private async runScheduledHostWrite(
+    actorId: string,
+    file: FileMeta,
+    timer: ReturnType<typeof setTimeout>,
+  ): Promise<void> {
+    const latest = this.pendingHostWrites.get(file.fileId);
+    // A newer keystroke replaced this timer; leave its entry alone.
+    if (latest?.timer !== timer) return;
+    this.pendingHostWrites.delete(file.fileId);
+    try {
+      await this.flushHostWrite(actorId, file);
+      await this.persistPendingHostWrites([], { remove: [file.fileId] });
+    } catch {
+      // Keep the failed write durable and retry via the alarm instead of
+      // dropping it; the Document DO still holds the authoritative text.
+      try {
+        await this.persistPendingHostWrites([
+          { actorId, fileId: file.fileId, path: file.path },
+        ]);
+        await this.scheduleAlarmAt(Date.now() + HOST_WRITE_RETRY_MS);
+      } catch {
+        // Best-effort auxiliary persistence.
       }
     }
   }
@@ -1176,14 +1268,24 @@ export class RoomDurableObject {
     await this.flushYjsUpdates(file.fileId);
     const text = (await this.documentRequest(file.fileId, "GET", "/text")) as {
       content: string;
+      seeded?: boolean;
     };
-    await this.requestHost({
+    // A document that was never seeded must not overwrite the host's file
+    // with an empty string.
+    if (text.seeded === false) return;
+    const response = await this.requestHost({
       op: "write",
       requesterId: actorId,
       fileId: file.fileId,
       path: file.path,
       content: text.content,
     });
+    if (!response.ok) {
+      throw new RoomError(
+        "FS_TIMEOUT",
+        response.error ?? "The host could not save that file",
+      );
+    }
   }
 
   private async clearPendingHostWrites(): Promise<void> {
@@ -1225,7 +1327,7 @@ export class RoomDurableObject {
         failed.push(item);
       }
     }
-    await this.persistPendingHostWrites(failed);
+    await this.persistPendingHostWrites(failed, { replace: true });
     if (failed.length > 0) {
       throw new RoomError(
         "FS_TIMEOUT",
@@ -1239,10 +1341,17 @@ export class RoomDurableObject {
     actor: ParticipantRecord,
     data: ClientPayloads["yjs_update"],
   ): Promise<void> {
-    if (!hasCapability(actor, "edit_code")) {
+    const roomState = await this.readState();
+    if (!roomState) return;
+    const currentActor = roomState.participants[actor.id];
+    if (
+      !currentActor ||
+      currentActor.state !== "ADMITTED" ||
+      !hasCapability(currentActor, "edit_code")
+    ) {
       throw new RoomError("FORBIDDEN", "The host hasn't granted edit access");
     }
-    const file = await this.findFile(data.fileId);
+    const file = roomState.files.find((entry) => entry.fileId === data.fileId);
     // A workspace replacement (host folder reload) gives every file a fresh
     // id. An update already in flight for the previous id is stale, not an
     // error the user should see; the client is about to receive the reset.
@@ -1252,12 +1361,11 @@ export class RoomDurableObject {
       throw new RoomError("INVALID_MESSAGE", "Empty update");
     if (bytes.length > MAX_YJS_UPDATE_BYTES)
       throw new RoomError("PAYLOAD_TOO_LARGE", "Update too large");
-    const roomState = await this.readState();
     // A local-fs document must be seeded from the host's disk before any
     // client update is applied. Otherwise a cold update can replace the
     // original file with an empty Yjs document (the Node gateway guards the
     // same hazard in acquireSeededDoc).
-    if (roomState?.room.workspaceMode === "local-fs") {
+    if (roomState.room.workspaceMode === "local-fs") {
       await this.seedColdDocument(file, actor.id);
     }
     await this.queueYjsUpdate(
@@ -1267,7 +1375,7 @@ export class RoomDurableObject {
       this.socketId(webSocket),
     );
     this.subscribeFile(actor.id, file.fileId);
-    if (roomState?.room.workspaceMode === "local-fs") {
+    if (roomState.room.workspaceMode === "local-fs") {
       // Do not read and rewrite the whole host file on every keystroke; a
       // trailing debounce collapses a typing burst into one disk write.
       await this.scheduleHostWrite(actor.id, file);
@@ -1388,7 +1496,22 @@ export class RoomDurableObject {
    * document DO records whether it has been seeded, so warm documents never
    * pay for a host round-trip.
    */
-  private async seedColdDocument(
+  private seedColdDocument(
+    file: FileMeta,
+    requesterId: string,
+  ): Promise<void> {
+    const existing = this.pendingSeeds.get(file.fileId);
+    if (existing) return existing;
+    const seed = this.seedColdDocumentOnce(file, requesterId).finally(() => {
+      if (this.pendingSeeds.get(file.fileId) === seed) {
+        this.pendingSeeds.delete(file.fileId);
+      }
+    });
+    this.pendingSeeds.set(file.fileId, seed);
+    return seed;
+  }
+
+  private async seedColdDocumentOnce(
     file: FileMeta,
     requesterId: string,
   ): Promise<void> {
@@ -1410,6 +1533,16 @@ export class RoomDurableObject {
         response.error ?? "Could not read the file from the host",
       );
     }
+    // The workspace may have been replaced or the file deleted while the host
+    // was reading; do not seed a document that no longer belongs to the room.
+    const current = await this.readState();
+    if (
+      !current ||
+      current.room.workspaceMode !== "local-fs" ||
+      !current.files.some((entry) => entry.fileId === file.fileId)
+    ) {
+      return;
+    }
     await this.documentRequest(file.fileId, "POST", "/seed", {
       content: response.content,
     });
@@ -1427,24 +1560,32 @@ export class RoomDurableObject {
     // Read-only participants may open a file and follow live edits. Writes
     // remain gated by handleYjsUpdate below. A sync request for a file id from
     // the previous workspace generation is stale; the reset replaces it.
-    const file = await this.findFile(data.fileId);
-    if (!file || file.kind !== "file") return;
     const state = await this.readState();
+    if (!state) return;
+    const currentActor = state.participants[actor.id];
+    if (!currentActor || currentActor.state !== "ADMITTED") {
+      throw new RoomError("NOT_ADMITTED", "You are not admitted to this room");
+    }
+    const file = state.files.find((entry) => entry.fileId === data.fileId);
+    if (!file || file.kind !== "file") return;
     // A sync request on a cold local-fs file must seed it from disk first,
     // otherwise the client receives an empty snapshot and a later edit from
     // that client replaces the file's real content.
-    if (state?.room.workspaceMode === "local-fs") {
+    if (state.room.workspaceMode === "local-fs") {
       await this.seedColdDocument(file, actor.id);
     }
     this.subscribeFile(actor.id, file.fileId);
     await this.replayFilePresence(webSocket, file.fileId);
     await this.flushYjsUpdates(file.fileId);
+    const query = data.stateVector
+      ? new URLSearchParams({ stateVector: data.stateVector }).toString()
+      : undefined;
     const result = (await this.documentRequest(
       file.fileId,
       "GET",
       "/diff",
       undefined,
-      data.stateVector,
+      query,
     )) as {
       update: string;
       kind: "snapshot" | "diff";
@@ -1480,8 +1621,10 @@ export class RoomDurableObject {
       // file by its previous id while the path now carries a fresh id. Fall
       // back to the path so the stale request does not surface an error.
       const file =
-        (data.fileId ? await this.findFile(data.fileId) : undefined) ??
-        (await this.findFileByPath(data.path));
+        (data.fileId
+          ? state.files.find((entry) => entry.fileId === data.fileId)
+          : undefined) ??
+        state.files.find((entry) => entry.path === data.path);
       if (!file || file.kind !== "file")
         throw new RoomError("CONFLICT", "File not found in this workspace");
       this.subscribeFile(actor.id, file.fileId);
@@ -1511,6 +1654,16 @@ export class RoomDurableObject {
     if (!hasCapability(actor, "file_write")) {
       throw new RoomError("FORBIDDEN", "The host hasn't granted edit access");
     }
+    const assertCanWrite = (current: DurableRoomState): void => {
+      const currentActor = current.participants[actor.id];
+      if (
+        !currentActor ||
+        currentActor.state !== "ADMITTED" ||
+        !hasCapability(currentActor, "file_write")
+      ) {
+        throw new RoomError("FORBIDDEN", "The host hasn't granted edit access");
+      }
+    };
     if (data.op === "create" || data.op === "mkdir") {
       if (state.files.length >= 600)
         throw new RoomError("CONFLICT", "Workspace file limit reached");
@@ -1540,19 +1693,21 @@ export class RoomDurableObject {
         mtime: Date.now(),
         lang: data.op === "mkdir" ? "plaintext" : languageFromPath(data.path),
       };
-      // The conflict pre-check ran against a snapshot; re-check inside the
-      // transaction so two concurrent creates cannot both land.
-      const created = await this.updateState((current) => {
-        if (current.files.some((entry) => entry.path === data.path))
-          return false;
+      // The pre-check ran against a snapshot; re-check the limit and path
+      // conflicts inside the transaction so concurrent creates cannot both
+      // land or exceed the workspace cap.
+      const createError = await this.updateState((current) => {
+        assertCanWrite(current);
+        if (current.files.length >= 600)
+          return "Workspace file limit reached";
+        const conflict = workspacePathConflict(current.files, data.path, {
+          allowImplicitDirectory: data.op === "mkdir",
+        });
+        if (conflict) return conflict;
         current.files.push(meta);
-        return true;
+        return null;
       });
-      if (!created)
-        throw new RoomError(
-          "CONFLICT",
-          "That path was just created by someone else",
-        );
+      if (createError) throw new RoomError("CONFLICT", createError);
       await this.broadcast("file_changed", {
         op: data.op,
         path: meta.path,
@@ -1588,9 +1743,28 @@ export class RoomDurableObject {
             response.error ?? "The host could not rename that entry",
           );
       }
-      await this.updateState((current) => {
+      const moved = await this.updateState((current) => {
+        assertCanWrite(current);
+        const currentFile = current.files.find(
+          (entry) => entry.fileId === file.fileId,
+        );
+        if (!currentFile || currentFile.path !== file.path) return false;
+        if (
+          workspaceMoveConflict(
+            current.files,
+            currentFile.path,
+            toPath,
+            currentFile.kind,
+          )
+        ) {
+          return false;
+        }
         for (const entry of current.files) {
-          const movedPath = moveWorkspacePath(entry.path, file.path, toPath);
+          const movedPath = moveWorkspacePath(
+            entry.path,
+            currentFile.path,
+            toPath,
+          );
           if (movedPath !== entry.path) {
             entry.path = movedPath;
             entry.lang =
@@ -1600,7 +1774,14 @@ export class RoomDurableObject {
             entry.mtime = Date.now();
           }
         }
+        return true;
       });
+      if (!moved) {
+        throw new RoomError(
+          "CONFLICT",
+          "That destination is no longer available",
+        );
+      }
       await this.broadcast("file_changed", {
         op: data.op,
         path: file.path,
@@ -1629,27 +1810,38 @@ export class RoomDurableObject {
             response.error ?? "The host could not delete that entry",
           );
       }
-      const deletedFiles = (await this.listFiles()).filter(
-        (entry) =>
-          entry.path === file.path ||
-          (file.kind === "dir" && entry.path.startsWith(`${file.path}/`)),
-      );
-      await this.updateState((current) => {
+      // Compute the doomed descendants inside the transaction: a concurrent
+      // create inside this directory during the host round-trip must not be
+      // left orphaned after its parent metadata disappears.
+      const deletedFiles = await this.updateState((current) => {
+        assertCanWrite(current);
+        const currentFile = current.files.find(
+          (entry) => entry.fileId === file.fileId,
+        );
+        const sourcePath = currentFile?.path ?? file.path;
+        const sourceKind = currentFile?.kind ?? file.kind;
+        const doomed = current.files.filter(
+          (entry) =>
+            entry.path === sourcePath ||
+            (sourceKind === "dir" && entry.path.startsWith(`${sourcePath}/`)),
+        );
         current.files = current.files.filter(
           (entry) =>
             !(
-              entry.path === file.path ||
-              (file.kind === "dir" && entry.path.startsWith(`${file.path}/`))
+              entry.path === sourcePath ||
+              (sourceKind === "dir" &&
+                entry.path.startsWith(`${sourcePath}/`))
             ),
         );
-        for (const entry of deletedFiles) {
-          if (entry.kind === "file") {
-            // The Node gateway clears presence and subscriptions together;
-            // clearFilePresence removes both.
-            this.clearFilePresence(entry.fileId);
-          }
-        }
+        return doomed;
       });
+      for (const entry of deletedFiles) {
+        if (entry.kind === "file") {
+          // The Node gateway clears presence and subscriptions together;
+          // clearFilePresence removes both.
+          this.clearFilePresence(entry.fileId);
+        }
+      }
       await Promise.allSettled(
         deletedFiles
           .filter((entry) => entry.kind === "file")
@@ -1707,6 +1899,21 @@ export class RoomDurableObject {
     }
     const rootName = data.rootName.slice(0, 120) || "Local folder";
     const workspaceId = data.workspaceId ?? null;
+    // Validate the snapshot before touching the current workspace so a
+    // malformed attach cannot destroy it.
+    const entries: WorkspacePathEntry[] = [];
+    for (const entry of data.snapshot) {
+      const conflict = workspacePathConflict(entries, entry.path, {
+        allowImplicitDirectory: entry.kind === "dir",
+      });
+      if (conflict) {
+        throw new RoomError(
+          "INVALID_MESSAGE",
+          `Invalid workspace snapshot: ${conflict}`,
+        );
+      }
+      entries.push({ path: entry.path, kind: entry.kind });
+    }
     // A reload reattaches the same folder. Flush the previous workspace's
     // pending disk writes before its documents are replaced; otherwise the
     // guest's last edits are lost in the debounce window. A genuinely
@@ -1739,6 +1946,12 @@ export class RoomDurableObject {
       lang: entry.kind === "file" ? languageFromPath(entry.path) : "plaintext",
     }));
     await this.updateState((current) => {
+      if (current.room.hostParticipantId !== actor.id) {
+        throw new RoomError(
+          "FORBIDDEN",
+          "Only the host can connect a local folder",
+        );
+      }
       current.files = files;
       current.room.workspaceMode = "local-fs";
       current.room.rootName = rootName;
@@ -1754,7 +1967,7 @@ export class RoomDurableObject {
     );
     await this.broadcast("workspace_reset", {
       files,
-      rootName: data.rootName,
+      rootName,
       mode: "local-fs",
     });
   }
@@ -1944,8 +2157,9 @@ export class RoomDurableObject {
         const waiting = requireTarget();
         if (waiting.state !== "WAITING")
           throw new RoomError("CONFLICT", "Participant is not waiting");
-        await this.updateState((current) => {
+        const denied = await this.updateState((current) => {
           const participant = current.participants[waiting.id];
+          if (!participant || participant.state !== "WAITING") return false;
           participant.state = "DENIED";
           participant.socketId = null;
           current.waiting = current.waiting.filter((id) => id !== waiting.id);
@@ -1955,7 +2169,11 @@ export class RoomDurableObject {
             if (credential.participantId === waiting.id)
               delete current.reconnectCredentials[hash];
           }
+          return true;
         });
+        if (!denied) {
+          throw new RoomError("CONFLICT", "Participant is no longer waiting");
+        }
         this.sendToParticipant(waiting.id, "denied", {
           reason: "The host denied your request to join",
         });
@@ -1976,8 +2194,18 @@ export class RoomDurableObject {
             "FORBIDDEN",
             "You cannot remove this participant",
           );
-        await this.updateState((current) => {
+        const kicked = await this.updateState((current) => {
           const participant = current.participants[victim.id];
+          const currentActor = current.participants[actor.id];
+          if (
+            !participant ||
+            participant.state !== "ADMITTED" ||
+            !currentActor ||
+            currentActor.state !== "ADMITTED" ||
+            !canKick(currentActor, participant)
+          ) {
+            return false;
+          }
           participant.state = "REMOVED";
           participant.socketId = null;
           participant.typing = false;
@@ -1989,7 +2217,15 @@ export class RoomDurableObject {
           // REMOVED check and gets the same FORBIDDEN response as the Node
           // gateway. Deleting it here returned UNAUTHENTICATED instead and
           // grew no useful security boundary: the state check still rejects.
+          return true;
         });
+        if (!kicked) {
+          throw new RoomError("CONFLICT", "Participant no longer exists");
+        }
+        for (const key of this.permissionRequestAt.keys()) {
+          if (key.startsWith(`${victim.id}:`))
+            this.permissionRequestAt.delete(key);
+        }
         this.sendToParticipant(victim.id, "kicked", {
           reason: "Removed by host",
         });
@@ -2109,6 +2345,15 @@ export class RoomDurableObject {
         if (victim.id === actor.id || victim.state !== "ADMITTED") {
           throw new RoomError("CONFLICT", "Pick an admitted participant");
         }
+        // The local folder bridge is bound to the current host's browser.
+        // Transferring host would leave the new host without a bridge and the
+        // old host with an orphaned one, so require a detach first.
+        if (state.room.workspaceMode === "local-fs") {
+          throw new RoomError(
+            "CONFLICT",
+            "Disconnect the local folder before transferring host",
+          );
+        }
         const replacementToken = randomToken();
         const replacementHash = await sha256Hex(replacementToken);
         const transferred = await this.updateState((current) => {
@@ -2132,6 +2377,7 @@ export class RoomDurableObject {
         });
         if (!transferred)
           throw new RoomError("CONFLICT", "Host ownership changed; try again");
+        await this.ctx.storage.delete(HOST_DETACH_KEY);
         for (const participantId of [actor.id, victim.id]) {
           await this.broadcast("permission_changed", {
             participantId,
@@ -2164,10 +2410,15 @@ export class RoomDurableObject {
       case "end_session": {
         if (!canEndSession(actor))
           throw new RoomError("FORBIDDEN", "Only the host can end the session");
-        await this.updateState((current) => {
+        const ended = await this.updateState((current) => {
+          if (current.room.hostParticipantId !== actor.id) return false;
           current.room.status = "ended";
           current.room.lastActivityAt = Date.now();
+          return true;
         });
+        if (!ended) {
+          throw new RoomError("FORBIDDEN", "Only the host can end the session");
+        }
         await this.broadcast("room_ended", { reason: "host_ended" });
         for (const webSocket of this.ctx.getWebSockets()) {
           webSocket.close(WS_CLOSE.ROOM_ENDED, "Session ended");
@@ -2443,15 +2694,21 @@ export class RoomDurableObject {
     kind: "edit" | "speak",
     note?: string,
   ): Promise<void> {
+    const now = Date.now();
+    const key = `${actor.id}:${kind}`;
+    if (now - (this.permissionRequestAt.get(key) ?? 0) < 3_000) return;
+    this.permissionRequestAt.set(key, now);
     const state = await this.readState();
     if (!state) return;
+    const currentActor = state.participants[actor.id];
+    if (!currentActor || currentActor.state !== "ADMITTED") return;
     for (const participant of Object.values(state.participants)) {
       if (participant.id === actor.id || participant.state !== "ADMITTED")
         continue;
       if (!hasCapability(participant, "manage_roles")) continue;
       this.sendToParticipant(participant.id, "permission_request", {
         participantId: actor.id,
-        name: actor.name,
+        name: currentActor.name,
         kind,
         note,
       });
@@ -2610,7 +2867,7 @@ export class RoomDurableObject {
     const result = (await response.json()) as Record<string, unknown>;
     if (!response.ok) {
       throw new RoomError(
-        "INTERNAL",
+        response.status === 413 ? "PAYLOAD_TOO_LARGE" : "INTERNAL",
         typeof result.error === "string"
           ? result.error
           : "Document unavailable",
@@ -2722,6 +2979,7 @@ export class RoomDurableObject {
     const state = await this.readState();
     if (!state) return;
 
+    const payload = this.encode(type, data);
     for (const webSocket of this.ctx.getWebSockets()) {
       if (exceptSocketId && this.socketId(webSocket) === exceptSocketId)
         continue;
@@ -2732,7 +2990,7 @@ export class RoomDurableObject {
       const participant = state.participants[attachment.participantId];
       if (!participant || participant.state !== "ADMITTED") continue;
 
-      this.send(webSocket, type, data);
+      this.sendEncoded(webSocket, payload);
     }
   }
 
@@ -2742,6 +3000,7 @@ export class RoomDurableObject {
     fileId: string,
     exceptSocketId?: string,
   ): Promise<void> {
+    const payload = this.encode(type, data);
     for (const webSocket of this.ctx.getWebSockets()) {
       if (exceptSocketId && this.socketId(webSocket) === exceptSocketId)
         continue;
@@ -2750,7 +3009,7 @@ export class RoomDurableObject {
       // file. They carry live edits and presence to readers too, not just to
       // participants with edit capability.
       if (!attachment.files.includes(fileId)) continue;
-      this.send(webSocket, type, data);
+      this.sendEncoded(webSocket, payload);
     }
   }
 
@@ -2776,9 +3035,10 @@ export class RoomDurableObject {
     type: T,
     data: ServerPayloads[T],
   ): void {
+    const payload = this.encode(type, data);
     for (const webSocket of this.ctx.getWebSockets()) {
       if (this.attachment(webSocket).participantId === participantId)
-        this.send(webSocket, type, data);
+        this.sendEncoded(webSocket, payload);
     }
   }
 
@@ -2793,21 +3053,30 @@ export class RoomDurableObject {
     }
   }
 
+  private encode<T extends keyof ServerPayloads>(
+    type: T,
+    data: ServerPayloads[T],
+  ): string {
+    return JSON.stringify({
+      v: PROTOCOL_VERSION,
+      id: randomToken(8),
+      type,
+      ts: Date.now(),
+      data,
+    });
+  }
+
   private send<T extends keyof ServerPayloads>(
     webSocket: WebSocket,
     type: T,
     data: ServerPayloads[T],
   ): void {
+    this.sendEncoded(webSocket, this.encode(type, data));
+  }
+
+  private sendEncoded(webSocket: WebSocket, payload: string): void {
     try {
-      webSocket.send(
-        JSON.stringify({
-          v: PROTOCOL_VERSION,
-          id: randomToken(8),
-          type,
-          ts: Date.now(),
-          data,
-        }),
-      );
+      webSocket.send(payload);
     } catch {
       try {
         webSocket.close(WS_CLOSE.REPLACED, "Connection is no longer available");
@@ -2942,18 +3211,21 @@ export class RoomDurableObject {
   }
 
   private assignedRole(value: unknown): Role {
-    return value === "CO_HOST" || value === "EDITOR" || value === "VIEWER"
-      ? value
-      : "VIEWER";
+    if (value === undefined || value === null) return "VIEWER";
+    if (value === "CO_HOST" || value === "EDITOR" || value === "VIEWER") {
+      return value;
+    }
+    throw new RoomError("INVALID_MESSAGE", "Invalid role");
   }
 
-  private uniqueName(requested: string, used: string[]): string {
+  private uniqueName(requested: string, used: Iterable<string>): string {
+    const usedNames = new Set(used);
     const base = requested.trim().slice(0, 48) || "Guest";
-    if (!used.includes(base.toLocaleLowerCase())) return base;
+    if (!usedNames.has(base.toLocaleLowerCase())) return base;
     for (let index = 2; index < 1000; index += 1) {
       const suffix = ` (${index})`;
       const candidate = `${base.slice(0, 48 - suffix.length).trimEnd()}${suffix}`;
-      if (!used.includes(candidate.toLocaleLowerCase())) return candidate;
+      if (!usedNames.has(candidate.toLocaleLowerCase())) return candidate;
     }
     return `${base.slice(0, 40)} ${Date.now().toString(36)}`;
   }

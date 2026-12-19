@@ -132,13 +132,27 @@ export async function replaceFiles(
   await multi.exec();
 }
 
-export async function removeFile(roomId: string, path: string): Promise<void> {
-  const redis = getRedis();
-  const raw = await redis.hget(keys.files(roomId), path);
-  const file = raw ? parseFile(raw) : null;
-  const multi = redis.multi().hdel(keys.files(roomId), path);
-  if (file) multi.hdel(keys.fileIndex(roomId), file.fileId);
-  await multi.exec();
+export async function removeFile(
+  roomId: string,
+  path: string,
+): Promise<boolean> {
+  const result = await getRedis().eval(
+    `
+      local raw = redis.call('HGET', KEYS[1], ARGV[1])
+      if not raw then return 0 end
+      redis.call('HDEL', KEYS[1], ARGV[1])
+      local ok, file = pcall(cjson.decode, raw)
+      if ok and type(file) == 'table' and file.fileId then
+        redis.call('HDEL', KEYS[2], file.fileId)
+      end
+      return 1
+    `,
+    2,
+    keys.files(roomId),
+    keys.fileIndex(roomId),
+    path,
+  );
+  return Number(result) === 1;
 }
 
 export async function renameFile(
@@ -146,27 +160,69 @@ export async function renameFile(
   from: string,
   to: string,
   file: FileMeta,
-): Promise<void> {
-  await renameFiles(roomId, [{ from, file: { ...file, path: to } }]);
+): Promise<boolean> {
+  return renameFiles(roomId, [{ from, file: { ...file, path: to } }]);
 }
 
-/** Atomically updates every metadata path involved in a directory move. */
+/**
+ * Atomically updates every metadata path involved in a directory move. The
+ * destination-conflict check runs inside the same script so two gateways
+ * cannot both move different entries onto the same path and silently overwrite
+ * one of them.
+ */
 export async function renameFiles(
   roomId: string,
   moves: Array<{ from: string; file: FileMeta }>,
-): Promise<void> {
-  if (moves.length === 0) return;
-  const redis = getRedis();
-  const multi = redis.multi();
-  const index: Record<string, string> = {};
+): Promise<boolean> {
+  if (moves.length === 0) return true;
+  const args: string[] = [getEnv().roomTtlSeconds.toString(), String(moves.length)];
   for (const { from, file } of moves) {
-    multi.hdel(keys.files(roomId), from);
-    multi.hset(keys.files(roomId), file.path, JSON.stringify(file));
-    index[file.fileId] = file.path;
+    args.push(from, file.path, JSON.stringify(file), file.fileId);
   }
-  multi.hset(keys.fileIndex(roomId), index);
-  multi.expire(keys.files(roomId), getEnv().roomTtlSeconds);
-  multi.expire(keys.fileIndex(roomId), getEnv().roomTtlSeconds);
-  withIndexOps(multi, roomId);
-  await multi.exec();
+  const result = await getRedis().eval(
+    `
+      local ttl = tonumber(ARGV[1])
+      local count = tonumber(ARGV[2])
+      local offset = 3
+      local sources = {}
+      for i = 1, count do
+        sources[ARGV[offset]] = true
+        offset = offset + 4
+      end
+      local destinations = {}
+      offset = 3
+      for i = 1, count do
+        local from = ARGV[offset]
+        local to = ARGV[offset + 1]
+        offset = offset + 4
+        if destinations[to] then return 0 end
+        destinations[to] = true
+        if redis.call('HEXISTS', KEYS[1], to) == 1 and not sources[to] then
+          return 0
+        end
+      end
+      offset = 3
+      for i = 1, count do
+        local from = ARGV[offset]
+        local to = ARGV[offset + 1]
+        local json = ARGV[offset + 2]
+        local fileId = ARGV[offset + 3]
+        offset = offset + 4
+        redis.call('HDEL', KEYS[1], from)
+        redis.call('HSET', KEYS[1], to, json)
+        redis.call('HSET', KEYS[2], fileId, to)
+      end
+      redis.call('EXPIRE', KEYS[1], ttl)
+      redis.call('EXPIRE', KEYS[2], ttl)
+      redis.call('SADD', KEYS[3], KEYS[2])
+      redis.call('EXPIRE', KEYS[3], ttl)
+      return 1
+    `,
+    3,
+    keys.files(roomId),
+    keys.fileIndex(roomId),
+    keys.roomKeys(roomId),
+    ...args,
+  );
+  return Number(result) === 1;
 }

@@ -16,6 +16,7 @@ import {
   replaceFiles,
   updateRoom,
   upsertFile,
+  withRoomLock,
 } from "../../rooms/repository";
 import { newId } from "../../rooms/tokens";
 import type { ParticipantRecord, RoomRecord } from "../../rooms/types";
@@ -37,7 +38,7 @@ import {
   type FsResponse,
 } from "../../fs/pending";
 import { clearRoomDocs, deleteDoc } from "../../yjs/store";
-import { cancelWritebacks, flushPendingWritebacks } from "../../fs/writeback";
+import { cancelWritebacks, flushPendingWritebacks, resumeWritebacks } from "../../fs/writeback";
 import { forgetFile, clearRoomPresence } from "../presence-store";
 import {
   moveWorkspacePath,
@@ -164,78 +165,136 @@ export async function handleFileOp(
   if (!file) throw new WsError("CONFLICT", "Entry not found");
 
   if (data.op === "rename" || data.op === "move") {
+    const op = data.op;
     const toPath = data.toPath?.trim();
     if (!toPath)
       throw new WsError("INVALID_MESSAGE", "Missing destination path");
     if (toPath === file.path) return;
     const conflict = workspaceMoveConflict(files, file.path, toPath, file.kind);
     if (conflict) throw new WsError("CONFLICT", conflict);
-    if (room.workspaceMode === "local-fs") {
-      const ack = await requestHost(
-        room,
-        "rename",
-        file.path,
-        { toPath },
-        ctx.id,
+
+    // Re-read the tree and mutate under the room lock: the `files` snapshot
+    // above may be seconds old by the time the host confirms the disk rename.
+    await withRoomLock(room.id, async () => {
+      const current = await listFiles(room.id);
+      const source = data.fileId
+        ? current.find((entry) => entry.fileId === data.fileId)
+        : current.find((entry) => entry.path === file.path);
+      if (!source) throw new WsError("CONFLICT", "Entry no longer exists");
+      if (toPath === source.path) return;
+      const freshConflict = workspaceMoveConflict(
+        current,
+        source.path,
+        toPath,
+        source.kind,
       );
-      if (!ack.ok)
+      if (freshConflict) throw new WsError("CONFLICT", freshConflict);
+
+      if (room.workspaceMode === "local-fs") {
+        const ack = await requestHost(
+          room,
+          "rename",
+          source.path,
+          { toPath },
+          ctx.id,
+        );
+        if (!ack.ok)
+          throw new WsError(
+            "CONFLICT",
+            ack.error ?? "The host could not rename that entry",
+          );
+      }
+
+      const affected = current.filter(
+        (entry) =>
+          entry.path === source.path ||
+          (source.kind === "dir" &&
+            entry.path.startsWith(`${source.path}/`)),
+      );
+      const movedEntries = affected.map((entry) => {
+        const nextPath = moveWorkspacePath(entry.path, source.path, toPath);
+        const moved: FileMeta = {
+          ...entry,
+          path: nextPath,
+          lang:
+            entry.kind === "file" ? languageFromPath(nextPath) : "plaintext",
+          mtime: Date.now(),
+        };
+        return { from: entry.path, file: moved };
+      });
+      const applied = await renameFiles(room.id, movedEntries);
+      if (!applied) {
+        // Another gateway took the destination after the host renamed the
+        // disk entry. Put the host tree back so metadata and disk stay in
+        // step, then report the conflict to the user.
+        if (room.workspaceMode === "local-fs") {
+          await requestHost(
+            room,
+            "rename",
+            toPath,
+            { toPath: source.path },
+            null,
+          ).catch(() => null);
+        }
         throw new WsError(
           "CONFLICT",
-          ack.error ?? "The host could not rename that entry",
+          "That path was just taken by someone else",
         );
-    }
-
-    const affected = files.filter(
-      (entry) =>
-        entry.path === file.path ||
-        (file.kind === "dir" && entry.path.startsWith(`${file.path}/`)),
-    );
-    const movedEntries = affected.map((entry) => {
-      const nextPath = moveWorkspacePath(entry.path, file.path, toPath);
-      const moved: FileMeta = {
-        ...entry,
-        path: nextPath,
-        lang: entry.kind === "file" ? languageFromPath(nextPath) : "plaintext",
-        mtime: Date.now(),
-      };
-      return { from: entry.path, file: moved };
+      }
+      const moved = movedEntries.find(
+        (entry) => entry.from === source.path,
+      )?.file;
+      if (!moved)
+        throw new WsError("INTERNAL", "Could not move workspace entry");
+      emit(
+        room.id,
+        "file_changed",
+        { op, path: source.path, toPath, meta: moved },
+        {},
+      );
     });
-    await renameFiles(room.id, movedEntries);
-    const moved = movedEntries.find((entry) => entry.from === file.path)?.file;
-    if (!moved) throw new WsError("INTERNAL", "Could not move workspace entry");
-    emit(
-      room.id,
-      "file_changed",
-      { op: data.op, path: file.path, toPath, meta: moved },
-      {},
-    );
     return;
   }
 
   if (data.op === "delete") {
-    if (room.workspaceMode === "local-fs") {
-      const ack = await requestHost(room, "delete", file.path, {}, ctx.id);
-      if (!ack.ok)
-        throw new WsError(
-          "CONFLICT",
-          ack.error ?? "The host could not delete that entry",
-        );
-    }
-    const doomed =
-      file.kind === "dir"
-        ? files.filter(
-            (entry) =>
-              entry.path === file.path ||
-              entry.path.startsWith(`${file.path}/`),
-          )
-        : [file];
-    for (const entry of doomed) {
-      clearFileSubscriptions(room.id, entry.fileId);
-      forgetFile(room.id, entry.fileId);
-      if (entry.kind === "file") await deleteDoc(room.id, entry.fileId);
-      await removeFile(room.id, entry.path);
-    }
-    emit(room.id, "file_changed", { op: "delete", path: file.path }, {});
+    // Resolve the target and remove every affected entry under the room lock.
+    // A directory listing fetched before the host round-trip can miss files
+    // created inside the directory while the delete was in flight.
+    await withRoomLock(room.id, async () => {
+      const current = await listFiles(room.id);
+      const target = data.fileId
+        ? current.find((entry) => entry.fileId === data.fileId)
+        : current.find((entry) => entry.path === file.path);
+      if (!target) return;
+      if (room.workspaceMode === "local-fs") {
+        const ack = await requestHost(room, "delete", target.path, {}, ctx.id);
+        if (!ack.ok)
+          throw new WsError(
+            "CONFLICT",
+            ack.error ?? "The host could not delete that entry",
+          );
+      }
+      const doomed =
+        target.kind === "dir"
+          ? current.filter(
+              (entry) =>
+                entry.path === target.path ||
+                entry.path.startsWith(`${target.path}/`),
+            )
+          : [target];
+      for (const entry of doomed) {
+        clearFileSubscriptions(room.id, entry.fileId);
+        forgetFile(room.id, entry.fileId);
+        if (entry.kind === "file") await deleteDoc(room.id, entry.fileId);
+        await removeFile(room.id, entry.path);
+      }
+      emit(
+        room.id,
+        "file_changed",
+        { op: "delete", path: target.path },
+        {},
+      );
+    });
     return;
   }
 
@@ -250,25 +309,31 @@ export async function handleFileOp(
 export async function detachLocalWorkspace(room: RoomRecord): Promise<void> {
   clearRoomFileSubscriptions(room.id);
   const previous = await listFiles(room.id);
-  cancelWritebacks(room.id);
-  await clearRoomDocs(room.id);
-  await clearRoomPresence(room.id);
-  await replaceFiles(room.id, []);
-  await updateRoom(room.id, {
-    workspaceMode: "virtual",
-    rootName: null,
-    workspaceId: null,
-  });
-  emit(
-    room.id,
-    "workspace_reset",
-    { files: [], rootName: null, mode: "virtual" },
-    {},
-  );
-  log.info("workspace detached without host", {
-    roomId: room.id,
-    removedEntries: previous.length,
-  });
+  try {
+    // Suspend new writebacks and drain ones already sent to the host before
+    // dropping the documents they belong to.
+    await cancelWritebacks(room.id);
+    await clearRoomDocs(room.id);
+    clearRoomPresence(room.id);
+    await replaceFiles(room.id, []);
+    await updateRoom(room.id, {
+      workspaceMode: "virtual",
+      rootName: null,
+      workspaceId: null,
+    });
+    emit(
+      room.id,
+      "workspace_reset",
+      { files: [], rootName: null, mode: "virtual" },
+      {},
+    );
+    log.info("workspace detached without host", {
+      roomId: room.id,
+      removedEntries: previous.length,
+    });
+  } finally {
+    resumeWritebacks(room.id);
+  }
 }
 
 export async function handleBridgeAttach(
@@ -284,28 +349,33 @@ export async function handleBridgeAttach(
     clearRoomFileSubscriptions(room.id);
     const previous = await listFiles(room.id);
     const nextMode: WorkspaceMode = "virtual";
-    await updateRoom(room.id, {
-      workspaceMode: nextMode,
-      rootName: null,
-      workspaceId: null,
-    });
-    cancelWritebacks(room.id);
-    await clearRoomDocs(room.id);
-    await replaceFiles(room.id, []);
-    emit(
-      room.id,
-      "workspace_reset",
-      {
-        files: [],
+    try {
+      await cancelWritebacks(room.id);
+      await updateRoom(room.id, {
+        workspaceMode: nextMode,
         rootName: null,
-        mode: nextMode,
-      },
-      {},
-    );
-    log.info("workspace detached", {
-      roomId: room.id,
-      removedEntries: previous.length,
-    });
+        workspaceId: null,
+      });
+      await clearRoomDocs(room.id);
+      clearRoomPresence(room.id);
+      await replaceFiles(room.id, []);
+      emit(
+        room.id,
+        "workspace_reset",
+        {
+          files: [],
+          rootName: null,
+          mode: nextMode,
+        },
+        {},
+      );
+      log.info("workspace detached", {
+        roomId: room.id,
+        removedEntries: previous.length,
+      });
+    } finally {
+      resumeWritebacks(room.id);
+    }
     return;
   }
 
@@ -317,17 +387,6 @@ export async function handleBridgeAttach(
     (room.workspaceId && workspaceId
       ? room.workspaceId === workspaceId
       : room.rootName === rootName);
-  if (sameWorkspace) {
-    const failures = await flushPendingWritebacks(room.id);
-    if (failures.length > 0) {
-      throw new WsError(
-        "FS_TIMEOUT",
-        "Could not save pending edits before reconnecting the folder",
-      );
-    }
-  } else {
-    cancelWritebacks(room.id);
-  }
   // A folder attach starts a new workspace generation. Fresh file ids keep
   // stale clients from merging their previous Yjs history into the documents
   // that are about to be seeded from disk (which would duplicate file text).
@@ -342,25 +401,45 @@ export async function handleBridgeAttach(
     };
   });
 
-  // Disk becomes the source of truth: invalidate subscriptions, drop cached
-  // Yjs docs, and reseed lazily.
-  clearRoomFileSubscriptions(room.id);
-  clearRoomPresence(room.id);
-  await clearRoomDocs(room.id);
-  await replaceFiles(room.id, nextFiles);
-  await updateRoom(room.id, {
-    workspaceMode: "local-fs",
-    rootName,
-    workspaceId,
-  });
+  try {
+    if (sameWorkspace) {
+      const failures = await flushPendingWritebacks(room.id);
+      if (failures.length > 0) {
+        throw new WsError(
+          "FS_TIMEOUT",
+          "Could not save pending edits before reconnecting the folder",
+        );
+      }
+    }
+    // Invalidate any writeback queued while the flush above ran, and wait for
+    // requests already sent to the host before replacing the workspace.
+    await cancelWritebacks(room.id);
 
-  emit(
-    room.id,
-    "workspace_reset",
-    { files: nextFiles, rootName: data.rootName, mode: "local-fs" },
-    {},
-  );
-  log.info("workspace attached", { roomId: room.id, files: nextFiles.length });
+    // Disk becomes the source of truth: invalidate subscriptions, drop cached
+    // Yjs docs, and reseed lazily.
+    clearRoomFileSubscriptions(room.id);
+    clearRoomPresence(room.id);
+    await clearRoomDocs(room.id);
+    await replaceFiles(room.id, nextFiles);
+    await updateRoom(room.id, {
+      workspaceMode: "local-fs",
+      rootName,
+      workspaceId,
+    });
+
+    emit(
+      room.id,
+      "workspace_reset",
+      { files: nextFiles, rootName: data.rootName, mode: "local-fs" },
+      {},
+    );
+    log.info("workspace attached", {
+      roomId: room.id,
+      files: nextFiles.length,
+    });
+  } finally {
+    resumeWritebacks(room.id);
+  }
 }
 
 export async function handleFsFileContent(

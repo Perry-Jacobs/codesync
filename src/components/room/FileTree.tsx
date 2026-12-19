@@ -26,6 +26,7 @@ import {
 } from "@/components/room/FileTreeRow";
 import type { HostWorkspaceApi } from "@/hooks/useHostWorkspace";
 import { hasCapability } from "@/lib/acl";
+import { cn } from "@/lib/utils";
 import {
   ancestorPaths,
   buildFileTree,
@@ -54,9 +55,12 @@ function parentOf(path: string): string {
 export function FileTree({
   host,
   onFileOpen,
+  reserveCloseSpace = false,
 }: {
   host: HostWorkspaceApi;
   onFileOpen?: () => void;
+  /** The compact drawer renders a floating sheet close button at the top right. */
+  reserveCloseSpace?: boolean;
 }) {
   const { send } = useSession();
   const files = useWorkspaceStore((state) => state.files);
@@ -128,11 +132,6 @@ export function FileTree({
     }
     if (!node.meta) return;
     openFile({ fileId: node.meta.fileId, path: node.meta.path });
-    send("file_op", {
-      op: "open",
-      fileId: node.meta.fileId,
-      path: node.meta.path,
-    });
     onFileOpen?.();
   };
 
@@ -195,7 +194,14 @@ export function FileTree({
 
   return (
     <aside className="flex h-full w-full flex-col bg-transparent">
-      <header className="flex h-10 shrink-0 items-center gap-1 border-b border-border bg-muted/20 px-2.5">
+      <header
+        className={cn(
+          "flex shrink-0 items-center gap-1 border-b border-border bg-muted/20",
+          // The mobile drawer's floating close button is vertically centred in
+          // a 48px-tall slot, so match that height and reserve its right edge.
+          reserveCloseSpace ? "h-12 pl-2.5 pr-10" : "h-10 px-2.5",
+        )}
+      >
         <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-foreground/80">
           {host.rootName ?? rootName ?? "Explorer"}
         </span>

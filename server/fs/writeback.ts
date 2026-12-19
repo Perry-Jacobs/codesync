@@ -12,8 +12,28 @@ import { createFsRequest, nextRequestId } from "./pending";
 const log = createLogger({ scope: "writeback" });
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const fileWriteQueues = new Map<string, Promise<unknown>>();
+/** Bumped whenever a room's workspace is detached or replaced. */
+const workspaceEpochs = new Map<string, number>();
+/** Rooms whose workspace is mid-reset and must not start new disk writes. */
+const suspendedRooms = new Set<string>();
 const DEBOUNCE_MS = 1200;
 const MAX_CONTENT = 400_000;
+
+function workspaceEpoch(roomId: string): number {
+  return workspaceEpochs.get(roomId) ?? 0;
+}
+
+function bumpWorkspaceEpoch(roomId: string): void {
+  workspaceEpochs.set(roomId, workspaceEpoch(roomId) + 1);
+}
+
+function workspaceChanged(): WriteNowResult {
+  return {
+    ok: false,
+    path: "",
+    error: "The local workspace changed",
+  };
+}
 
 export interface WorkspaceWriteFailure {
   path: string;
@@ -36,12 +56,16 @@ export function scheduleWriteback(
   fileId: string,
   delay = DEBOUNCE_MS,
 ): void {
+  if (suspendedRooms.has(roomId)) return;
   const key = `${roomId}:${fileId}`;
   if (timers.has(key)) return;
   const timer = setTimeout(() => {
     timers.delete(key);
+    // writeNow resolves with a failure result instead of rejecting, so a
+    // fire-and-forget timer can never surface an unhandled rejection.
     void writeNow(roomId, fileId);
   }, delay);
+  timer.unref?.();
   timers.set(key, timer);
 }
 
@@ -54,7 +78,11 @@ interface WriteNowResult {
 async function writeFileNow(
   roomId: string,
   fileId: string,
+  epoch: number,
 ): Promise<WriteNowResult> {
+  if (suspendedRooms.has(roomId) || workspaceEpoch(roomId) !== epoch) {
+    return { ...workspaceChanged(), path: fileId };
+  }
   const room = await getRoom(roomId);
   if (!room || room.workspaceMode !== "local-fs" || room.status === "ended") {
     return {
@@ -97,6 +125,12 @@ async function writeFileNow(
       error: "The host folder is disconnected",
     };
   }
+  // Last gate before the write leaves the gateway: a workspace reset that
+  // completed while this task was queued or fetching state must not write an
+  // old edit into the newly attached folder.
+  if (suspendedRooms.has(roomId) || workspaceEpoch(roomId) !== epoch) {
+    return { ...workspaceChanged(), path: file.path };
+  }
 
   const requestId = nextRequestId();
   const request = await createFsRequest(
@@ -110,6 +144,9 @@ async function writeFileNow(
     requestId,
     6000,
   );
+  if (suspendedRooms.has(roomId) || workspaceEpoch(roomId) !== epoch) {
+    return { ...workspaceChanged(), path: file.path };
+  }
   sendToParticipant(room.id, host.id, "fs_request", {
     requestId,
     op: "write",
@@ -129,10 +166,30 @@ async function writeFileNow(
 /** Prevents a manual save and debounced writeback from racing on one path. */
 function writeNow(roomId: string, fileId: string): Promise<WriteNowResult> {
   const key = `${roomId}:${fileId}`;
+  const epoch = workspaceEpoch(roomId);
   const previous = fileWriteQueues.get(key) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
-    .then(() => writeFileNow(roomId, fileId));
+    .then(async (): Promise<WriteNowResult> => {
+      if (suspendedRooms.has(roomId) || workspaceEpoch(roomId) !== epoch) {
+        return { ...workspaceChanged(), path: fileId };
+      }
+      try {
+        return await writeFileNow(roomId, fileId, epoch);
+      } catch (error) {
+        log.warn("disk write failed", {
+          roomId,
+          fileId,
+          error: String(error),
+        });
+        return {
+          ok: false,
+          path: fileId,
+          error:
+            error instanceof Error ? error.message : "The disk write failed",
+        };
+      }
+    });
   const queued = next.finally(() => {
     if (fileWriteQueues.get(key) === queued) fileWriteQueues.delete(key);
   });
@@ -236,10 +293,29 @@ export async function flushPendingWritebacks(
     }));
 }
 
-export function cancelWritebacks(roomId: string): void {
+/**
+ * Aborts debounced and queued writebacks for a room whose workspace is being
+ * detached or replaced, then drains any write already sent to the host before
+ * the caller clears documents or swaps folders. The room stays suspended
+ * until `resumeWritebacks` is called once the replacement has landed.
+ */
+export async function cancelWritebacks(roomId: string): Promise<void> {
+  suspendedRooms.add(roomId);
+  bumpWorkspaceEpoch(roomId);
+  const prefix = `${roomId}:`;
   for (const [key, timer] of timers) {
-    if (!key.startsWith(`${roomId}:`)) continue;
+    if (!key.startsWith(prefix)) continue;
     clearTimeout(timer);
     timers.delete(key);
   }
+  const inFlight: Promise<unknown>[] = [];
+  for (const [key, queue] of fileWriteQueues) {
+    if (key.startsWith(prefix)) inFlight.push(queue);
+  }
+  if (inFlight.length > 0) await Promise.allSettled(inFlight);
+}
+
+/** Re-enables writebacks after a workspace reset has completed or failed. */
+export function resumeWritebacks(roomId: string): void {
+  suspendedRooms.delete(roomId);
 }

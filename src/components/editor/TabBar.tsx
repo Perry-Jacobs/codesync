@@ -20,8 +20,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useSession } from "@/components/providers/session-provider";
-import { encodeStateVector, getClientDoc } from "@/lib/yjs/client";
 import { cn } from "@/lib/utils";
 import { useWorkspaceStore, type OpenTab } from "@/stores/workspace.store";
 
@@ -53,7 +51,6 @@ function TabContents({ tab }: { tab: OpenTab }) {
 }
 
 export function TabBar() {
-  const { send } = useSession();
   const tabs = useWorkspaceStore((state) => state.tabs);
   const activeFileId = useWorkspaceStore((state) => state.activeFileId);
   const setActive = useWorkspaceStore((state) => state.setActive);
@@ -107,15 +104,9 @@ export function TabBar() {
   const visibleIds = new Set(visibleTabs.map((tab) => tab.fileId));
   const overflowTabs = tabs.filter((tab) => !visibleIds.has(tab.fileId));
 
-  const activate = (fileId: string, path: string): void => {
+  const activate = (fileId: string): void => {
     if (fileId === activeFileId) return;
     setActive(fileId);
-    const doc = getClientDoc(fileId);
-    if (doc) {
-      send("yjs_sync_request", { fileId, stateVector: encodeStateVector(doc) });
-    } else {
-      send("file_op", { op: "open", fileId, path });
-    }
   };
 
   if (tabs.length === 0) return null;
@@ -146,7 +137,7 @@ export function TabBar() {
                   role="tab"
                   aria-selected={active}
                   title={tab.path}
-                  onClick={() => activate(tab.fileId, tab.path)}
+                  onClick={() => activate(tab.fileId)}
                   onAuxClick={(event) => {
                     if (event.button === 1) closeTab(tab.fileId);
                   }}
@@ -210,7 +201,7 @@ export function TabBar() {
                 </DropdownMenuSubTrigger>
                 <DropdownMenuSubContent>
                   <DropdownMenuItem
-                    onSelect={() => activate(tab.fileId, tab.path)}
+                    onSelect={() => activate(tab.fileId)}
                   >
                     Open file
                   </DropdownMenuItem>

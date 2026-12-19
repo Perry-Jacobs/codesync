@@ -86,10 +86,12 @@ export function useYjsFile(
     return yjsBus.on((event) => {
       if (event.fileId !== fileId) return;
       applyRemoteUpdate(doc, event.update);
-      setSynced(true);
       // A vector or a snapshot marks a reply to our sync request. Live diffs
       // are also delivered as yjs_sync, so they must not count as the reply.
-      if (event.stateVector || event.kind === "snapshot") {
+      const isSyncResponse =
+        Boolean(event.stateVector) || event.kind === "snapshot";
+      if (isSyncResponse) {
+        setSynced(true);
         syncResponseRef.current = true;
       }
       if (!canEdit) return;
@@ -135,6 +137,7 @@ export function useYjsFile(
       try {
         const full = encodeFullState(doc);
         if (full.length > 8) send("yjs_update", { fileId, update: full });
+        setSynced(true);
       } catch (error) {
         reportOversize(error, warnedOversizeRef);
       }

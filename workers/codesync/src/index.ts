@@ -44,10 +44,13 @@ export default {
       else if (url.pathname === "/api/rooms")
         response = await handleRooms(request, env, url);
       else if (url.pathname.startsWith("/api/rooms/")) {
-        const key = decodeURIComponent(
-          url.pathname.slice("/api/rooms/".length),
-        );
-        if (!isRoomKey(key))
+        let key: string | null = null;
+        try {
+          key = decodeURIComponent(url.pathname.slice("/api/rooms/".length));
+        } catch {
+          key = null;
+        }
+        if (!key || !isRoomKey(key))
           response = apiError(400, "BAD_REQUEST", "Invalid room key");
         else response = await roomInfo(env, key);
       } else {
@@ -353,6 +356,29 @@ function apiError(
   });
 }
 
+function mergeVary(existing: string | null, value: string): string {
+  const tokens = existing
+    ? existing
+        .split(",")
+        .map((token) => token.trim())
+        .filter(Boolean)
+    : [];
+  if (!tokens.some((token) => token.toLowerCase() === value.toLowerCase())) {
+    tokens.push(value);
+  }
+  return tokens.join(", ");
+}
+
+function withVary(response: Response, value: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set("vary", mergeVary(headers.get("vary"), value));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function withCors(
   response: Response,
   request: Request,
@@ -363,7 +389,7 @@ function withCors(
   // with the regular Response constructor (which only accepts 200-599).
   if (response.status === 101) return response;
   const origin = request.headers.get("Origin");
-  if (!origin) return response;
+  if (!origin) return withVary(response, "Origin");
   const configured = (env.ALLOWED_ORIGINS ?? "")
     .split(",")
     .map((value) => value.trim().replace(/\/$/, ""))
@@ -374,7 +400,7 @@ function withCors(
     !configured.includes("*") &&
     !configured.includes(normalized)
   )
-    return response;
+    return withVary(response, "Origin");
   const headers = new Headers(response.headers);
   headers.set("access-control-allow-origin", normalized);
   headers.set("access-control-allow-methods", "GET,POST,OPTIONS");
@@ -382,7 +408,7 @@ function withCors(
     "access-control-allow-headers",
     "content-type, x-codesync-client-id",
   );
-  headers.append("vary", "Origin");
+  headers.set("vary", mergeVary(headers.get("vary"), "Origin"));
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

@@ -8,7 +8,9 @@ import type { NextConfig } from "next";
 const apiOrigin = process.env.NEXT_PUBLIC_API_URL?.trim().replace(/\/$/, "");
 
 const connectSources = ["'self'", "ws:", "wss:"];
-if (apiOrigin?.startsWith("https://")) {
+// Local development points at an http:// Worker origin; the configured API
+// must be reachable or room creation and lookups fail the CSP check.
+if (apiOrigin?.startsWith("https://") || apiOrigin?.startsWith("http://")) {
   connectSources.push(apiOrigin);
 }
 

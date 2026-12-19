@@ -19,6 +19,7 @@ interface ChatPanelProps {
 export function ChatPanel({ variant = "desktop" }: ChatPanelProps) {
   const { send } = useSession();
   const chat = useRoomStore((state) => state.chat);
+  const participants = useRoomStore((state) => state.participants);
   const self = useRoomStore((state) => state.self);
   const clearUnread = useUiStore((state) => state.clearUnread);
   const chatVisible = useUiStore(
@@ -60,10 +61,13 @@ export function ChatPanel({ variant = "desktop" }: ChatPanelProps) {
     }
   }, [chat]);
 
+  const previousLength = useRef(chat.length);
   useEffect(() => {
+    const grew = chat.length > previousLength.current;
+    previousLength.current = chat.length;
     if (nearBottom) {
       endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-    } else {
+    } else if (grew) {
       setUnseenMessages((count) => count + 1);
     }
   }, [chat.length, nearBottom]);
@@ -159,11 +163,9 @@ export function ChatPanel({ variant = "desktop" }: ChatPanelProps) {
             </p>
           ) : (
             chat.map((message) => {
-              const author = useRoomStore
-                .getState()
-                .participants.find(
-                  (entry) => entry.id === message.participantId,
-                );
+              const author = participants.find(
+                (entry) => entry.id === message.participantId,
+              );
               const mine = message.participantId === self?.id;
               return (
                 <div

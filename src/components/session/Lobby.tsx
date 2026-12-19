@@ -74,6 +74,7 @@ export function Lobby({
   const [loading, setLoading] = useState(true);
   const [submitted, setSubmitted] = useState(false);
   const [removed, setRemoved] = useState(false);
+  const joiningRef = useRef(false);
   const infoAtCapacityError = useRef<RoomInfoResponse | null>(null);
 
   useEffect(() => {
@@ -131,21 +132,25 @@ export function Lobby({
   }, [roomKey]);
 
   const join = useCallback(() => {
-    if (preview) return;
+    if (preview || joiningRef.current) return;
     const displayName = name.trim();
     if (!displayName) {
       toast.error("Enter a display name");
       return;
     }
+    joiningRef.current = true;
     window.localStorage.setItem(NAME_KEY, displayName);
     window.localStorage.setItem(MEDIA_KEY, JSON.stringify({ mic, cam }));
     const started = connect({ displayName, mic, cam, claimHost: false });
-    if (!started) toast.error("Could not start the connection");
-    else setSubmitted(true);
+    if (!started) {
+      joiningRef.current = false;
+      toast.error("Could not start the connection");
+    } else setSubmitted(true);
   }, [cam, connect, mic, name, preview]);
 
   const handleRemoved = useCallback(() => {
     clearReconnectCredential(roomKey);
+    joiningRef.current = false;
     setRemoved(true);
     setSubmitted(false);
     disconnect();
@@ -185,6 +190,7 @@ export function Lobby({
       return;
     }
     infoAtCapacityError.current ??= info;
+    joiningRef.current = false;
     setSubmitted(false);
     if (error) toast.dismiss(`PARTICIPANT_LIMIT:${error}`);
   }, [capacityError, error, info]);
@@ -231,6 +237,8 @@ export function Lobby({
         <div className="flex flex-wrap justify-center gap-2">
           <Button
             onClick={() => {
+              if (joiningRef.current) return;
+              joiningRef.current = true;
               clearReconnectCredential(roomKey);
               setRemoved(false);
               setSubmitted(true);
@@ -241,6 +249,7 @@ export function Lobby({
                 claimHost: false,
               });
               if (!started) {
+                joiningRef.current = false;
                 setSubmitted(false);
                 toast.error("Could not start the connection");
               }

@@ -60,6 +60,9 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
   const rootRef = useRef<DirHandleLike | null>(null);
   const savedRef = useRef<DirHandleLike | null>(null);
   const rootScopeRef = useRef<string | null>(null);
+  /** Invalidates an in-flight attach when the user disconnects or scope changes. */
+  const operationRef = useRef(0);
+  const intentRef = useRef<"attach" | "disconnect">("disconnect");
   const scope = `${roomKey}:${sessionEpoch}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
@@ -70,27 +73,57 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
       prompt: boolean,
       workspaceId: string = newWorkspaceId(),
     ): Promise<boolean> => {
+      const operation = ++operationRef.current;
       const attachScope = scopeRef.current;
+      intentRef.current = "attach";
+      const isCurrent = (): boolean =>
+        operation === operationRef.current &&
+        attachScope === scopeRef.current &&
+        intentRef.current === "attach";
+      const wasDisconnected = (): boolean =>
+        (intentRef.current as "attach" | "disconnect") === "disconnect";
       const granted = await ensurePermission(handle, "readwrite", prompt);
-      if (attachScope !== scopeRef.current) return false;
+      if (!isCurrent()) return false;
       if (!granted) {
         toast.error("Folder access was not granted");
         return false;
       }
       const snapshot = await buildSnapshot(handle);
-      if (attachScope !== scopeRef.current) return false;
+      if (!isCurrent()) return false;
+      // Persist the id before announcing the attach. A reload must reuse the
+      // same identity or the gateway cannot tell that pending guest edits
+      // belong to this folder and would discard them. Do this before flipping
+      // the connected state so a failed storage write never leaves the UI
+      // claiming a folder the gateway was never told about.
+      try {
+        await set(storageKey(roomKey), handle);
+        await set(idStorageKey(roomKey), workspaceId);
+      } catch (error) {
+        if (isCurrent()) {
+          rootRef.current = null;
+          rootScopeRef.current = null;
+          savedRef.current = null;
+          setRootName(null);
+          setSavedName(null);
+          setHostFolderConnected(false);
+        }
+        throw error;
+      }
+      if (!isCurrent()) {
+        // A disconnect raced the persistence; make sure the cancelled attach
+        // does not resurrect the saved handle on the next visit.
+        if (wasDisconnected()) {
+          await del(storageKey(roomKey)).catch(() => undefined);
+          await del(idStorageKey(roomKey)).catch(() => undefined);
+        }
+        return false;
+      }
       rootRef.current = handle;
       rootScopeRef.current = attachScope;
       savedRef.current = handle;
       setRootName(handle.name);
       setSavedName(handle.name);
       setHostFolderConnected(true);
-      // Persist the id before announcing the attach. A reload must reuse the
-      // same identity or the gateway cannot tell that pending guest edits
-      // belong to this folder and would discard them.
-      await set(storageKey(roomKey), handle);
-      await set(idStorageKey(roomKey), workspaceId);
-      if (attachScope !== scopeRef.current) return false;
       send("fs_bridge_attach", {
         connected: true,
         rootName: handle.name,
@@ -154,6 +187,8 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
   }, [attach, roomKey]);
 
   const disconnect = useCallback(async (): Promise<void> => {
+    operationRef.current += 1;
+    intentRef.current = "disconnect";
     rootRef.current = null;
     rootScopeRef.current = null;
     savedRef.current = null;
@@ -198,6 +233,8 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
 
   // Never let a folder handle cross a room/session boundary.
   useEffect(() => {
+    operationRef.current += 1;
+    intentRef.current = "disconnect";
     rootRef.current = null;
     rootScopeRef.current = null;
     savedRef.current = null;
@@ -205,6 +242,16 @@ export function useHostWorkspace(roomKey: string): HostWorkspaceApi {
     setSavedName(null);
     setHostFolderConnected(false);
   }, [roomKey, sessionEpoch, setHostFolderConnected]);
+
+  // A late attach finishing after unmount must not announce a bridge nobody
+  // is listening for. Do not send a detach here (see note above).
+  useEffect(
+    () => () => {
+      operationRef.current += 1;
+      intentRef.current = "disconnect";
+    },
+    [],
+  );
 
   // Do not announce a detach when this hook unmounts. A page reload unmounts
   // it before the gateway's debounced host-disk write has fired; sending

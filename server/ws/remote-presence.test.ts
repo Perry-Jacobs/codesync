@@ -126,6 +126,24 @@ test("remote permission changes refresh local ACL and clear revoked cursor state
   clearParticipant(roomId, "editor");
 });
 
+test("remote workspace reset and room end discard cached documents", () => {
+  for (const [type, data] of [
+    ["workspace_reset", { files: [], rootName: null, mode: "virtual" }],
+    ["room_ended", { reason: "host_ended" }],
+  ] as const) {
+    const cleanup = applyRemoteRoomMessage(
+      `room-cleanup-${type}`,
+      serverMessage(type, data as never),
+      [],
+    );
+    assert.deepEqual(cleanup, {
+      participantIdToClear: null,
+      clearFileSubscriptions: true,
+      discardRoomDocs: true,
+    });
+  }
+});
+
 test("revoking a co-host edit grant clears remote presence", () => {
   const roomId = "room-cohost-revocation-test";
   const participant = {

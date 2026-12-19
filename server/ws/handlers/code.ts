@@ -276,7 +276,21 @@ async function acquireSeededDoc(
           seeded = true;
           return;
         } catch (error) {
-          await deleteDoc(room.id, file.fileId);
+          // Only delete the snapshot when this gateway still owns the seed
+          // lock and nobody published a valid snapshot in the meantime. A
+          // seed timeout or an expired lock must not erase another gateway's
+          // already-seeded document.
+          try {
+            const existing = await loadDocSnapshot(room.id, file.fileId);
+            if (existing) {
+              applyDocSnapshot(room.id, file.fileId, existing);
+            } else {
+              const owner = await redis.get(lockKey);
+              if (owner === token) await deleteDoc(room.id, file.fileId);
+            }
+          } catch {
+            // Best effort: the lock TTL and the next open recover.
+          }
           throw error;
         } finally {
           await releaseSeedLock(redis, lockKey, token);
@@ -309,10 +323,20 @@ export async function openFile(
   const createdSubscription = subscribeFile(ctx, file.fileId);
 
   try {
+    let delivered = false;
     await withFileLock(`${room.id}:${file.fileId}`, async () => {
-      await acquireSeededDoc(room, file, ctx);
-      await deliverSnapshot(ctx, room, file);
+      // Re-read under the lock: a workspace reset can replace the file after
+      // the initial lookup and before the lock is acquired.
+      const current = await getFileById(room.id, file.fileId);
+      if (!current || current.kind !== "file") return;
+      delivered = true;
+      await acquireSeededDoc(room, current, ctx);
+      await deliverSnapshot(ctx, room, current);
     });
+    if (!delivered) {
+      if (createdSubscription) unsubscribeFile(ctx, file.fileId);
+      return;
+    }
   } catch (error) {
     if (createdSubscription) unsubscribeFile(ctx, file.fileId);
     throw error;
@@ -342,12 +366,18 @@ export async function handleFileSyncRequest(
   const createdSubscription = subscribeFile(ctx, file.fileId);
 
   try {
+    let applied = false;
     await withFileLock(`${room.id}:${file.fileId}`, async () => {
-      await acquireSeededDoc(room, file, ctx);
+      // A reset can remove the file between the lookup above and lock
+      // acquisition; never seed or serve a document for a stale file id.
+      const current = await getFileById(room.id, file.fileId);
+      if (!current || current.kind !== "file") return;
+      applied = true;
+      await acquireSeededDoc(room, current, ctx);
       const stateVector = data.stateVector
         ? new Uint8Array(Buffer.from(data.stateVector, "base64"))
         : undefined;
-      const update = encodeDiff(room.id, file.fileId, stateVector);
+      const update = encodeDiff(room.id, current.fileId, stateVector);
       if (!update) throw new WsError("INTERNAL", "Document unavailable");
       const encoded = Buffer.from(update).toString("base64");
       if (encoded.length > MAX_YJS_PAYLOAD_CHARS) {
@@ -357,12 +387,16 @@ export async function handleFileSyncRequest(
         );
       }
       ctx.send("yjs_sync", {
-        fileId: file.fileId,
+        fileId: current.fileId,
         update: encoded,
         kind: stateVector ? "diff" : "snapshot",
-        stateVector: encodeStateVectorBase64(room.id, file.fileId),
+        stateVector: encodeStateVectorBase64(room.id, current.fileId),
       });
     });
+    if (!applied) {
+      if (createdSubscription) unsubscribeFile(ctx, file.fileId);
+      return;
+    }
   } catch (error) {
     if (createdSubscription) unsubscribeFile(ctx, file.fileId);
     throw error;
@@ -383,30 +417,40 @@ export async function handleYjsUpdate(
   // stale; the client is about to receive the new file ids.
   if (!file || file.kind !== "file") return;
   const createdSubscription = subscribeFile(ctx, file.fileId);
+  let applied = false;
 
   try {
     await withFileLock(`${room.id}:${file.fileId}`, async () => {
+      // A reset can remove the file between the lookup above and lock
+      // acquisition; never seed or apply an update to a stale file id.
+      const current = await getFileById(room.id, file.fileId);
+      if (!current || current.kind !== "file") return;
       // A local-fs document must be seeded from the host's disk before any
       // client update is applied. Otherwise a cold update can replace the
       // original file with an empty Yjs document.
-      await acquireSeededDoc(room, file, ctx);
+      await acquireSeededDoc(room, current, ctx);
       const bytes = Buffer.from(data.update, "base64");
       if (bytes.length === 0)
         throw new WsError("INVALID_MESSAGE", "Empty update");
       if (bytes.length > MAX_YJS_UPDATE_BYTES)
         throw new WsError("PAYLOAD_TOO_LARGE", "Update too large");
 
-      const applied = applyUpdate(
+      const updated = applyUpdate(
         room.id,
-        file.fileId,
+        current.fileId,
         new Uint8Array(bytes),
         ctx.id,
       );
-      if (!applied) throw new WsError("CONFLICT", "Update rejected");
+      if (!updated) throw new WsError("CONFLICT", "Update rejected");
+      applied = true;
     });
   } catch (error) {
     if (createdSubscription) unsubscribeFile(ctx, file.fileId);
     throw error;
+  }
+  if (!applied) {
+    if (createdSubscription) unsubscribeFile(ctx, file.fileId);
+    return;
   }
 
   emit(

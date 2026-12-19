@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { isValidBase64 } from "./crypto";
 import {
   MAX_CONTENT_CHARS,
   MAX_MESSAGE_BYTES,
@@ -112,7 +113,11 @@ const messageSchema = z.discriminatedUnion("type", [
     type: z.literal("yjs_update"),
     data: z.object({
       fileId,
-      update: z.string().min(4).max(MAX_YJS_PAYLOAD_CHARS),
+      update: z
+        .string()
+        .min(4)
+        .max(MAX_YJS_PAYLOAD_CHARS)
+        .refine(isValidBase64, "invalid base64 update"),
     }),
   }),
   z.object({
@@ -120,7 +125,14 @@ const messageSchema = z.discriminatedUnion("type", [
     type: z.literal("yjs_sync_request"),
     data: z.object({
       fileId,
-      stateVector: z.string().max(MAX_YJS_PAYLOAD_CHARS).optional(),
+      stateVector: z
+        .string()
+        .max(MAX_YJS_PAYLOAD_CHARS)
+        .refine(
+          (value) => value === "" || isValidBase64(value),
+          "invalid base64 state vector",
+        )
+        .optional(),
     }),
   }),
   z.object({ ...envelope, type: z.literal("cursor_move"), data: cursor }),

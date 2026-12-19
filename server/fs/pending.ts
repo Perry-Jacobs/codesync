@@ -61,6 +61,7 @@ export async function createFsRequest(
       void getRedis().del(keys.fsRequest(requestId));
       resolve({ ok: false, error: "Host did not answer in time" });
     }, timeoutMs);
+    timer.unref?.();
     pending.set(requestId, {
       roomId: record.roomId,
       requesterSocketId: record.requesterSocketId,
@@ -102,47 +103,55 @@ export async function acceptFsResponse(
   response: FsResponse,
 ): Promise<boolean> {
   const redis = getRedis();
-  const raw = await redis.get(keys.fsRequest(requestId));
-  if (!raw) {
-    console.warn("[fs] response request record missing", { requestId });
-    return false;
-  }
-  let record: FsRequestRecord;
-  try {
-    record = JSON.parse(raw) as FsRequestRecord;
-  } catch {
-    console.warn("[fs] response request record invalid", { requestId });
-    return false;
-  }
-  if (
-    record.roomId !== roomId ||
-    record.hostParticipantId !== hostParticipantId ||
-    record.targetSocketId !== hostSocketId
-  ) {
-    console.warn("[fs] response request record mismatch", {
-      requestId,
-      expectedRoomId: record.roomId,
-      actualRoomId: roomId,
-      expectedHostParticipantId: record.hostParticipantId,
-      actualHostParticipantId: hostParticipantId,
-      expectedSocketId: record.targetSocketId,
-      actualSocketId: hostSocketId,
-    });
-    return false;
-  }
-  const claimed = await redis.set(
+  // Validate the request record, claim the response, and delete the request in
+  // one Lua script so two gateways receiving the same host answer cannot both
+  // pass the check or leave a half-claimed response behind.
+  const result = await redis.eval(
+    `
+      local raw = redis.call('GET', KEYS[1])
+      if not raw then return 1 end
+      local ok, record = pcall(cjson.decode, raw)
+      if not ok or type(record) ~= 'table' then return 2 end
+      if record.roomId ~= ARGV[1]
+        or record.hostParticipantId ~= ARGV[2]
+        or record.targetSocketId ~= ARGV[3] then
+        return 3
+      end
+      if redis.call('EXISTS', KEYS[2]) == 1 then return 4 end
+      redis.call('SET', KEYS[2], ARGV[4], 'EX', tonumber(ARGV[5]))
+      redis.call('DEL', KEYS[1])
+      return 0
+    `,
+    2,
+    keys.fsRequest(requestId),
     keys.fsResponse(requestId),
+    roomId,
+    hostParticipantId,
+    hostSocketId,
     JSON.stringify(response),
-    "EX",
     REQUEST_TTL_SECONDS,
-    "NX",
   );
-  if (!claimed) {
-    console.warn("[fs] response already claimed", { requestId });
-    return false;
+  switch (Number(result)) {
+    case 0:
+      return true;
+    case 1:
+      console.warn("[fs] response request record missing", { requestId });
+      return false;
+    case 2:
+      console.warn("[fs] response request record invalid", { requestId });
+      return false;
+    case 3:
+      console.warn("[fs] response request record mismatch", {
+        requestId,
+        roomId,
+        hostParticipantId,
+        hostSocketId,
+      });
+      return false;
+    default:
+      console.warn("[fs] response already claimed", { requestId });
+      return false;
   }
-  await redis.del(keys.fsRequest(requestId));
-  return true;
 }
 
 export function publishFsResponse(

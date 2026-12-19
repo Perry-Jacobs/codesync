@@ -155,3 +155,16 @@ export async function verifyReconnectToken(
     return null;
   }
 }
+
+/**
+ * Consumes a reconnect token's JTI after the admission succeeds. The token
+ * stays valid while the handshake is in flight so a failed attempt can retry,
+ * but a captured token cannot be replayed once the participant is admitted.
+ */
+export async function revokeReconnectToken(jti: string): Promise<void> {
+  try {
+    await getRedis().del(keys.reconnect(jti));
+  } catch {
+    // The credential expires with its TTL; a failed delete is not fatal.
+  }
+}

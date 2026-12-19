@@ -11,7 +11,8 @@ import type { ParticipantRecord } from "../rooms/types";
 import { hasCapability } from "@/lib/acl";
 import { applyRemoteRoomMessage } from "./remote-presence";
 import { createLogger } from "../logger";
-import { applyUpdate, releaseDoc } from "../yjs/store";
+import { applyUpdate, discardRoomDocs, releaseDoc } from "../yjs/store";
+import { clearRoomPresence } from "./presence-store";
 import { handleFsBusPayload, type FsBusPayload } from "../fs/pending";
 
 import {
@@ -121,18 +122,14 @@ export function closeRoomSockets(
 ): void {
   const sockets = roomSockets.get(roomId);
   if (!sockets) return;
-  for (const socket of sockets.values()) {
-    socket.unbind();
+  // Do not unbind or drop the registry here: the close event runs
+  // detachSocket(), which needs the room id to unregister each socket, clear
+  // presence, release document references, and let idle rooms expire. Unbinding
+  // first made that cleanup return early and leaked the room's sockets.
+  for (const socket of [...sockets.values()]) {
+    socket.closing = true;
     socket.close(code, reason);
   }
-  roomSockets.delete(roomId);
-  const files = fileSubscriptions.get(roomId);
-  if (files) {
-    for (const [fileId, subscribers] of files) {
-      for (const socketId of subscribers) releaseDoc(roomId, fileId, socketId);
-    }
-  }
-  fileSubscriptions.delete(roomId);
 }
 
 export function subscribeFile(ctx: SocketContext, fileId: string): boolean {
@@ -339,6 +336,15 @@ export async function initBus(): Promise<void> {
                 payload.roomId,
                 cleanup.participantIdToClear,
               );
+            }
+            if (cleanup.discardRoomDocs) {
+              // Remote gateways must drop their in-memory documents when the
+              // workspace is replaced or the session ends; otherwise a later
+              // bus update could mark a stale doc dirty and recreate the Redis
+              // snapshot after the initiating gateway cleared it.
+              discardRoomDocs(payload.roomId);
+              clearRoomFileSubscriptions(payload.roomId);
+              clearRoomPresence(payload.roomId);
             }
             // Keep this gateway's server-side Yjs document current when another
             // gateway accepts an edit. The same CRDT update is also forwarded to

@@ -289,20 +289,25 @@ export function EditorPane() {
       if (event.kind === "cursor") {
         next.line = event.line;
         next.column = event.column;
-      } else if (event.kind === "selection") {
-        next.ranges = event.ranges;
-      } else if (event.kind === "viewport") {
+        remoteStateRef.current.set(participant.id, next);
+        manager.updateCursor(next);
         if (followingRef.current === participant.id) {
-          editor.revealLineNearTop(Math.max(1, event.topLine + 1));
+          editor.revealLineInCenterIfOutsideViewport(
+            Math.max(1, event.line + 1),
+          );
         }
         return true;
       }
-
-      remoteStateRef.current.set(participant.id, next);
-      manager.update(next);
-
-      if (event.kind === "cursor" && followingRef.current === participant.id) {
-        editor.revealLineInCenterIfOutsideViewport(Math.max(1, event.line + 1));
+      if (event.kind === "selection") {
+        next.ranges = event.ranges;
+        remoteStateRef.current.set(participant.id, next);
+        manager.updateSelection(next);
+        return true;
+      }
+      if (event.kind === "viewport") {
+        if (followingRef.current === participant.id) {
+          editor.revealLineNearTop(Math.max(1, event.topLine + 1));
+        }
       }
       return true;
     };

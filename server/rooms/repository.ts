@@ -156,7 +156,6 @@ export async function createRoom(
     .expire(keys.files(roomId), ttl)
     .expire(keys.host(roomId), ttl)
     .expire(keys.roomKeys(roomId), ttl)
-    .sadd(keys.activeRooms(), roomId)
     .exec();
 
   await storeHostToken(roomId, hostId, hostToken);
@@ -285,21 +284,30 @@ export async function transferHost(
 export async function touchRoom(roomId: string): Promise<void> {
   const now = Date.now();
   const previous = touchState.get(roomId) ?? { activityAt: 0, ttlAt: 0 };
-  const next = { ...previous };
-  if (now - previous.activityAt >= TOUCH_ACTIVITY_MS) {
-    next.activityAt = now;
-    await updateRoom(roomId, {}).catch(() => null);
-  }
-  if (now - previous.ttlAt >= TOUCH_TTL_MS) {
-    next.ttlAt = now;
-    const ttl = getEnv().roomTtlSeconds;
-    const redis = getRedis();
-    const multi = redis.multi();
-    const tracked = await redis.smembers(keys.roomKeys(roomId));
-    for (const key of tracked) multi.expire(key, ttl);
-    await multi.exec();
-  }
+  const updateActivity = now - previous.activityAt >= TOUCH_ACTIVITY_MS;
+  const refreshTtl = now - previous.ttlAt >= TOUCH_TTL_MS;
+  if (!updateActivity && !refreshTtl) return;
+  const next = {
+    activityAt: updateActivity ? now : previous.activityAt,
+    ttlAt: refreshTtl ? now : previous.ttlAt,
+  };
+  // Claim the window before awaiting Redis so concurrent messages do not all
+  // repeat the same activity update and TTL refresh.
   touchState.set(roomId, next);
+  try {
+    if (updateActivity) await updateRoom(roomId, {});
+    if (refreshTtl) {
+      const ttl = getEnv().roomTtlSeconds;
+      const redis = getRedis();
+      const multi = redis.multi();
+      const tracked = await redis.smembers(keys.roomKeys(roomId));
+      for (const key of tracked) multi.expire(key, ttl);
+      await multi.exec();
+    }
+  } catch {
+    // Roll back only if a later call has not already advanced the timers.
+    if (touchState.get(roomId) === next) touchState.set(roomId, previous);
+  }
 }
 
 export async function scheduleRoomExpiry(roomId: string): Promise<void> {
