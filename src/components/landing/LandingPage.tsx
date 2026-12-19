@@ -356,7 +356,6 @@ export function LandingPage() {
         <div className="border-t border-border">
           <div className="mx-auto flex max-w-6xl flex-col gap-2 px-6 py-5 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
             <p>Created by Perry Jacobs</p>
-            <p>Built with Next.js, Yjs, WebRTC, and Cloudflare.</p>
           </div>
         </div>
       </footer>
